@@ -162,6 +162,7 @@ namespace CfipClient
             d["githubWebProxyPort"] = "443";
             d["githubWebProxyMode"] = "pac";
             d["githubWebProxySystemProxy"] = "true";
+            d["githubGitProxy"] = "true";
             d["githubProxyPort"] = "8080";
             d["githubProxyDomains"] = string.Join("|", GitHubWebProxy.Known);
             d["githubWebProxyUpstream"] = "https://gh.ifeng369.top";
@@ -1893,6 +1894,8 @@ namespace CfipClient
                 if (!_hostsMode && cfg.Bool("githubWebProxySystemProxy", true))
                     _sysProxySet = SystemProxy.Enable(_pacPort, log);
 
+                if (GitProxySetup.Enabled(cfg)) GitProxySetup.Enable(cfg, log);
+
                 log.Write("[webproxy] 已启动 127.0.0.1:" + cfg.Int("githubWebProxyPort", 443) +
                           "（模式 " + Mode(cfg) + "，PAC " + PacUrl(cfg) + "）-> " + Upstream(cfg));
                 return true;
@@ -1915,6 +1918,7 @@ namespace CfipClient
                 _proxyAccept = null;
                 try { HostsManager.ApplyWebProxy(cfg, new List<string>(), log); } catch { }
                 if (_sysProxySet) { try { SystemProxy.Disable(log); } catch { } _sysProxySet = false; }
+                try { GitProxySetup.Disable(log); } catch { }
                 log.Write("[webproxy] 已停止，hosts 代理记录已移除");
             }
         }
@@ -2155,7 +2159,7 @@ namespace CfipClient
                     var resHeadText = Encoding.ASCII.GetString(resHeadBytes);
                     var stm = Regex.Match(resHeadText, "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
                     if (stm.Success) logStatus = stm.Groups["c"].Value;
-                    var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText));
+                    var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
                     ssl.Write(resOut, 0, resOut.Length);
                     ssl.Flush();
 
@@ -2319,7 +2323,7 @@ namespace CfipClient
                             var resHeadText = Encoding.ASCII.GetString(resHeadBytes);
                             var stm = Regex.Match(resHeadText, "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
                             if (stm.Success) logStatus = stm.Groups["c"].Value;
-                            var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText));
+                            var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
                             ssl.Write(resOut, 0, resOut.Length);
                             ssl.Flush();
 
@@ -2388,7 +2392,7 @@ namespace CfipClient
             return ms.Length == 0 ? null : ms.ToArray();
         }
 
-        private static string RewriteResponse(string head)
+        private static string RewriteResponse(string head, string host)
         {
             var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
             var sb = new StringBuilder();
@@ -2404,6 +2408,7 @@ namespace CfipClient
                     if (name.Equals("Location", StringComparison.OrdinalIgnoreCase))
                     {
                         if (val.StartsWith("/https://") || val.StartsWith("/http://")) val = val.Substring(1);
+                        else if (val.StartsWith("/") && !val.StartsWith("//")) val = "https://" + host + val;
                         ln = name + ": " + val;
                     }
                     else if (name.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
@@ -2574,6 +2579,131 @@ namespace CfipClient
             catch (Exception ex)
             {
                 log.Write("[webproxy] 取消系统代理失败: " + ex.Message);
+            }
+        }
+    }
+
+    internal static class GitProxySetup
+    {
+        private static readonly string[] Keys = new string[]
+        {
+            "http.https://github.com.proxy",
+            "http.sslBackend",
+            "http.schannelCheckRevoke"
+        };
+
+        private static string UndoPath()
+        {
+            try { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "git-proxy-undo.ini"); }
+            catch { return "git-proxy-undo.ini"; }
+        }
+
+        private static string Run(string args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("git", args);
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.CreateNoWindow = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                using (var p = Process.Start(psi))
+                {
+                    string o = p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    p.WaitForExit(4000);
+                    return o.Trim();
+                }
+            }
+            catch { return null; }
+        }
+
+        private static string Get(string key)
+        {
+            var s = Run("config --global --get-all \"" + key + "\"");
+            return s == null ? null : s;
+        }
+
+        private static void Set(string key, string value)
+        {
+            Run("config --global --replace-all \"" + key + "\" \"" + value + "\"");
+        }
+
+        private static void Unset(string key)
+        {
+            Run("config --global --unset-all \"" + key + "\"");
+        }
+
+        public static bool Enabled(Config cfg)
+        {
+            return cfg.Bool("githubGitProxy", true);
+        }
+
+        public static void Enable(Config cfg, Logger log)
+        {
+            try
+            {
+                var proxyUrl = "http://127.0.0.1:" + cfg.Int("githubProxyPort", 8080);
+                var undo = UndoPath();
+
+                if (!File.Exists(undo))
+                {
+                    var sb = new StringBuilder();
+                    foreach (var k in Keys)
+                    {
+                        var v = Get(k);
+                        sb.Append(k).Append('\t').Append(v == null || v.Length == 0 ? "\u0001" : v).Append("\r\n");
+                    }
+                    File.WriteAllText(undo, sb.ToString(), new UTF8Encoding(false));
+                }
+
+                Set("http.https://github.com.proxy", proxyUrl);
+                Set("http.sslBackend", "schannel");
+                Set("http.schannelCheckRevoke", "false");
+                log.Write("[git] 已设置 git 走本地代理 " + proxyUrl + "（sslBackend=schannel，关闭吊销检查）");
+            }
+            catch (Exception ex)
+            {
+                log.Write("[git] 设置 git 代理失败: " + ex.Message);
+            }
+        }
+
+        public static void Disable(Logger log)
+        {
+            try
+            {
+                var undo = UndoPath();
+                if (!File.Exists(undo)) return;
+                var lines = File.ReadAllLines(undo, Encoding.UTF8);
+                foreach (var line in lines)
+                {
+                    if (line.Length == 0) continue;
+                    var parts = line.Split('\t');
+                    if (parts.Length < 2) continue;
+                    var key = parts[0];
+                    var val = parts[1];
+                    if (val == "\u0001")
+                    {
+                        Unset(key);
+                        continue;
+                    }
+                    // 不把指向本机已停止的 socks 代理恢复回去
+                    if (key.EndsWith(".proxy", StringComparison.OrdinalIgnoreCase) &&
+                        val.StartsWith("socks", StringComparison.OrdinalIgnoreCase) &&
+                        (val.IndexOf("127.0.0.1", StringComparison.Ordinal) >= 0 || val.IndexOf("localhost", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        Unset(key);
+                        continue;
+                    }
+                    Set(key, val);
+                }
+                File.Delete(undo);
+                log.Write("[git] 已恢复原有 git 代理配置");
+            }
+            catch (Exception ex)
+            {
+                log.Write("[git] 恢复 git 配置失败: " + ex.Message);
             }
         }
     }

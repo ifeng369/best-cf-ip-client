@@ -13,3 +13,4 @@ logs/
 icon*.png
 icon-*.html
 gh-proxy-ca.pfx
+git-proxy-undo.ini
