@@ -1,33 +1,36 @@
 # best-cf-ip client
 
-Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe），包含两个程序：
+Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 
-1. `cfip-client.exe` —— 每小时优选 Cloudflare IP，生成 `best-cf-ip.txt` 推送到 `ifeng369/best-cf-ip`，并把最优 IP 写进 hosts 的 Cloudflare 块
-2. `gh-proxy.exe` —— GitHub 代理：在 `127.0.0.1:8080` 提供 CONNECT 代理 + PAC（默认，不写 hosts），或把域名在 hosts 里指向 `127.0.0.1:443` 做 TLS 终结，统一转发到 Cloudflare Worker（`gh.ifeng369.top`）
+- `cfip-client.exe` —— 每小时优选 Cloudflare IP，生成 `best-cf-ip.txt` 推送到 `ifeng369/best-cf-ip`，把最优 IP 写进 hosts 的 Cloudflare 块；同时内置 GitHub 代理：在 `127.0.0.1:8080` 提供 CONNECT 代理 + PAC（默认，不写 hosts），或把域名在 hosts 里指向 `127.0.0.1:443` 做 TLS 终结，统一转发到 Cloudflare Worker（`gh.ifeng369.top`）
 
 ## 运行
 
 ```powershell
 .\build.ps1
 
-.\cfip-client.exe              # CF 优选主程序（常驻托盘）
+.\cfip-client.exe              # 主程序（常驻托盘）
 .\cfip-client.exe --once       # 跑一轮：检测 + 发布 + hosts + GitHub 代理（如有）
 .\cfip-client.exe --dry-run    # 只检测，不发布、不改 hosts
 .\cfip-client.exe --no-hosts   # 不写 hosts
-
-.\gh-proxy.exe                 # GitHub 代理独立运行（常驻托盘）
-.\gh-proxy.exe --from-cfip     # 由 cfip-client 拉起时用（不显示「开机启动」）
 ```
 
-两个 exe 都需要管理员权限（写 hosts、装本地根证书），exe 内嵌 `requireAdministrator` 清单，登录自启会弹一次 UAC。
+程序需要管理员权限（写 hosts、装本地根证书），exe 内嵌 `requireAdministrator` 清单，登录自启会弹一次 UAC。
+
+## 界面
+
+底部按钮：`检测并发布 | 检测 | 配置 | 打开日志 | 打开 hosts | ☐开机启动 | ☐GitHub代理`
+
+- `检测并发布`：只有配了 PAT 和发布仓库时才显示（否则自动隐藏）
+- `配置`：界面化改配置（仓库、PAT、数据源、探测域名、并发、定时、hosts 开关），底部「代理设置…」打开域名勾选窗口
+- `GitHub代理`：直接开关代理，勾上即启动 443/8080 监听
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
-| `cfip-client.cs` | 全部公共源码（CF 优选、发布、hosts、代理、配置、日志、托盘） |
-| `gh-proxy.cs` | gh-proxy 程序入口与界面 |
-| `build.ps1` | 调用系统自带 csc 编译两个 exe |
+| `cfip-client.cs` | 全部源码（CF 优选、发布、hosts、代理、配置界面、日志、托盘） |
+| `build.ps1` | 调用系统自带 csc 编译 |
 | `config.sample.ini` | 配置样例（`config.ini` 含 DPAPI 加密 token，不入库） |
 | `state.ini` | 上次运行结果（启动后直接回显，不重跑） |
 | `logs/` | 运行日志，保留 14 天 |
@@ -42,7 +45,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe），包含两
 
 定时完全由程序内的计时器负责（不用计划任务）。启动不自动跑，之后每 `intervalMinutes` 分钟一轮；手动点按钮会重算下次时间。关窗口收进托盘；托盘菜单可显示界面、立即检测、打开日志、退出。
 
-## GitHub 代理（gh-proxy）
+## GitHub 代理（内置在 cfip-client）
 
 两种接入方式，改配置或点界面「设置」切换：
 
@@ -57,7 +60,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe），包含两
 
 「设置」对话框里可以逐个勾选域名：勾选的走代理，不勾的直连（PAC 名单与 hosts 代理块都按勾选结果生成，证书 SAN 覆盖全部域名，改勾选不需要重装证书）。
 
-界面：顶部显示状态与监听信息，中间是转发日志（方法、域名、状态码、大小、耗时、速度），底部是「启动/停止代理」「设置」「打开 hosts」「开机启动」与实时速度/连接数/累计流量。关窗口收进托盘，退出时自动停止监听并清理 hosts 代理块/系统代理。
+界面：底部「GitHub代理」勾选即开关代理，日志区会打印每条转发记录（时间、方法、域名、状态码、大小、耗时）；「配置 → 代理设置…」里逐域名勾选与切换模式。关窗口收进托盘，退出时自动停止监听并清理 hosts 代理块/系统代理。
 
 首次启用会把本地根证书装进「受信任的根证书颁发机构」（`gh-proxy-ca.pfx` 保存在程序目录，可随时删除并重装）。
 

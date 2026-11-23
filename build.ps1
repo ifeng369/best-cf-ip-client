@@ -27,8 +27,5 @@ function Build-App($outName, $sources, $main, $icon) {
     Write-Host ("built: {0} ({1:N0} bytes)" -f $out, (Get-Item $out).Length)
 }
 
-# main app
+# main app (GitHub 代理已合并进来，不再单独构建 gh-proxy.exe)
 Build-App 'cfip-client.exe' @((Join-Path $root 'cfip-client.cs')) 'CfipClient.Program'
-
-# standalone GitHub proxy app (shares the same sources)
-Build-App 'gh-proxy.exe' @((Join-Path $root 'cfip-client.cs'), (Join-Path $root 'gh-proxy.cs')) 'CfipClient.GhProxyProgram' 'gh.ico'

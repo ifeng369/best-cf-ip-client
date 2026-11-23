@@ -151,13 +151,6 @@ namespace CfipClient
             d["runOnStart"] = "false";
             d["startMinimized"] = "false";
             d["logKeepDays"] = "14";
-            d["githubDomains"] = GitHubHosts.DefaultDomains;
-            d["githubDohUrls"] = GitHubHosts.DefaultDoh;
-            d["githubMetaUrl"] = "https://api.github.com/meta";
-            d["githubExtraSources"] = GitHubHosts.DefaultExtraSource;
-            d["githubExtraCacheMinutes"] = "30";
-            d["githubConcurrency"] = "6";
-            d["githubProbeParallel"] = "8";
             d["githubWebProxy"] = "false";
             d["githubWebProxyPort"] = "443";
             d["githubWebProxyMode"] = "pac";
@@ -168,9 +161,6 @@ namespace CfipClient
             d["githubWebProxyUpstream"] = "https://gh.ifeng369.top";
             d["githubConnectTimeoutMs"] = "1500";
             d["githubHttpTimeoutMs"] = "3500";
-            d["githubAutoUpdate"] = "true";
-            d["githubHostsIps"] = "3";
-            d["githubHostsRefreshMinutes"] = "5";
             foreach (var kv in d) cfg._items.Add(new KeyValuePair<string, string>(kv.Key, kv.Value));
             cfg.Save();
             return cfg;
@@ -976,674 +966,7 @@ namespace CfipClient
     /// GitHub 直连 IP 探测：候选来自 api.github.com/meta 的官方段位 + 国内可用的 DoH 实查结果，
     /// 逐个用正确 SNI 建 TLS 连接并发出该域名对应的 HTTP 请求，取最快的可用 IP 写入 hosts。
     /// </summary>
-    internal static class GitHubHosts
-    {
-        public const string DefaultDomains =
-            "github.com|api.github.com|codeload.github.com|raw.githubusercontent.com|github.githubassets.com";
 
-        // 只用 doh.pub：阿里/360 的 DoH 会返回 20.247.166.x / 57.155.223.x 这类被污染的地址，
-        // 探测时能通、真实请求会挂住（实测 20.247.166.64 / 20.6.7.16 先 124ms 后全线超时）。
-        public const string DefaultDoh = "https://doh.pub/dns-query";
-
-        // 额外 hosts 源（标准 hosts 格式：IP 域名），多个用 | 分隔；raw 直连不稳会自动走 jsDelivr / gh 代理镜像。
-        public const string DefaultExtraSource =
-            "https://raw.githubusercontent.com/maxiaof/github-hosts/refs/heads/master/hosts|" +
-            "https://raw.githubusercontent.com/ineo6/hosts/refs/heads/master/hosts";
-
-        // 域名 -> { 探测路径, 可接受状态码 }：要求的状态必须是「只有真正服务该域名的边缘才会返回」，
-        // 否则别的边缘回个 404 也会被当成可用（实测 185.199.x.153 pages 边缘冒充 raw 返回 404）
-        private static readonly Dictionary<string, string[]> Known = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
-        {
-            { "github.com", new[] { "/", "200" } },
-            { "api.github.com", new[] { "/rate_limit", "200" } },
-            { "codeload.github.com", new[] { "/", "301" } },
-            { "raw.githubusercontent.com", new[] { "/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top50.txt", "200" } },
-            { "github.githubassets.com", new[] { "/", "301,404" } },
-        };
-
-        internal class GhProbe
-        {
-            public string Ip;
-            public string Domain;
-            public bool Ok;
-            public string Err = "";
-            public double TlsMs;
-            public double TtfbMs;
-            public long Bytes;
-            public double Score { get { return TlsMs + TtfbMs; } }
-        }
-
-        public class GhResult
-        {
-            public bool Ok;
-            public string Error = "";
-            public int Domains;
-            public int Probed;
-            public bool HostsChanged;
-            public string Message = "";
-            public List<string> Chosen = new List<string>();
-            public Dictionary<string, string> Map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        }
-
-        /// <summary>串行化：主窗定时器、--gh 和弹窗可能同时触发。</summary>
-        internal static readonly object Gate = new object();
-
-        public static GhResult Run(Config cfg, Logger log)
-        {
-            lock (Gate) { return RunCore(cfg, log); }
-        }
-
-        private static GhResult RunCore(Config cfg, Logger log)
-        {
-            var r = new GhResult();
-            try
-            {
-                var domains = cfg.List("githubDomains", DefaultDomains);
-                if (domains.Length == 0) throw new Exception("githubDomains 为空");
-                log.Write("=== GitHub hosts 检测开始（" + domains.Length + " 个域名）===");
-
-                var meta = FetchMeta(cfg, log);
-                var extras = FetchExtraHosts(cfg, log);
-                var prev = HostsManager.ReadGhManaged();
-                int conc = Math.Max(2, cfg.Int("githubConcurrency", 16));
-                var lines = new List<string>();
-                int probed = 0;
-
-                foreach (var d in domains)
-                {
-                    var cands = new List<string>();
-                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    string old;
-                    if (prev.TryGetValue(d, out old)) if (seen.Add(old)) cands.Add(old);
-                    // 种子优先：长期实测可用的边缘，DoH/meta 只做兜底（它们常返回“探测能过、真实连不上”的地址）
-                    foreach (var ip in Seeds) if (seen.Add(ip)) cands.Add(ip);
-                    foreach (var ip in DohLookup(cfg, d, log)) if (seen.Add(ip)) cands.Add(ip);
-                    List<string> extraIps;
-                    if (extras.TryGetValue(d, out extraIps)) foreach (var ip in extraIps) if (seen.Add(ip)) cands.Add(ip);
-                    foreach (var ip in meta) if (seen.Add(ip)) cands.Add(ip);
-
-                    var passed = ProbeDomain(cfg, d, cands, conc, log);
-                    probed += Math.Min(cands.Count, 24);
-
-                    // 该组一个可用 IP 都没有：间隔后整组重测一次（抖动量大多个候选全灭）
-                    if (passed.Count == 0)
-                    {
-                        log.Write("[retry] " + d + " 本轮无可用 IP，重测一次");
-                        Thread.Sleep(800);
-                        passed = ProbeDomain(cfg, d, cands, conc, log);
-                        probed += Math.Min(cands.Count, 24);
-                    }
-
-                    if (passed.Count == 0)
-                    {
-                        if (old != null)
-                        {
-                            lines.Add(old + " " + d);
-                            log.Write("[warn] " + d + " 本轮无可用 IP，保留原 " + old);
-                        }
-                        else
-                        {
-                            log.Write("[warn] " + d + " 无可用 IP（候选 " + cands.Count + "）");
-                        }
-                        continue;
-                    }
-
-                    var best = passed[0];
-                    var pick = best;
-                    if (old != null)
-                    {
-                        var keep = passed.FirstOrDefault(x => x.Ip == old);
-                        // 现用 IP 可能只是瞬时抖动，失败时单独补测一次
-                        if (keep == null)
-                        {
-                            var retry = Probe(cfg, d, old);
-                            if (retry.Ok)
-                            {
-                                keep = retry;
-                                log.Write("  [retry] " + d + " 原 IP " + old + " 复测通过（TLS " + retry.TlsMs.ToString("0") + "ms）");
-                            }
-                        }
-                        // 抖动抑制：现用 IP 仍然可用且不离谱就保留
-                        if (keep != null && keep.Score <= best.Score * 2.2) pick = keep;
-                    }
-                    // 二次确认：同一个 IP 再打一次，避免“探测通、真实请求挂住”的地址
-                    pick = ConfirmPick(cfg, d, passed, pick, log);
-                    // 非种子候选（DoH/meta 里冒出来的）只在没有任何现成可用时才会被选中，
-                    // 这类地址经常“探测通、真实连不上”，宁可不换也不要写坏
-                    if (old != null && Array.IndexOf(Seeds, pick.Ip) < 0)
-                    {
-                        // 原 IP 还能通就保持，不通才用它兜底
-                        var reOld = Probe(cfg, d, old);
-                        if (reOld.Ok)
-                        {
-                            log.Write("  " + d + " -> 非种子候选 " + pick.Ip + " 不可靠，保持原 IP " + old);
-                            pick = reOld;
-                        }
-                    }
-                    // 每个域名写多条：Windows 会按顺序尝试，一条挂了不至于整站打不开
-                    var ips = new List<string> { pick.Ip };
-                    int maxIps = Math.Max(1, cfg.Int("githubHostsIps", 3));
-                    foreach (var cand in passed)
-                    {
-                        if (ips.Count >= maxIps) break;
-                        if (ips.Contains(cand.Ip)) continue;
-                        ips.Add(cand.Ip);
-                    }
-                    r.Map[d] = pick.Ip;
-                    if (!HostsManager.IsProxiedDomain(cfg, d))
-                        foreach (var ipx in ips) lines.Add(ipx + " " + d);
-                    log.Write("  " + d + " -> " + string.Join(" / ", ips.ToArray()) + "（TLS " + pick.TlsMs.ToString("0") + "ms  TTFB " + pick.TtfbMs.ToString("0") + "ms" +
-                              (pick == best ? "" : "，沿用") + "）");
-                }
-
-                r.Domains = domains.Length;
-                r.Probed = probed;
-                if (lines.Count == 0) throw new Exception("所有域名都没有可用 IP，未改动 hosts");
-                r.Chosen = lines;
-
-                var res = HostsManager.ApplyGh(cfg, lines, log);
-                r.HostsChanged = res.Changed;
-                r.Message = res.Message;
-                r.Ok = res.Ok;
-                if (!res.Ok) log.Write("[error] " + res.Message);
-
-                // 写入后按真实域名再走一遍：探测通过但实际请求挂住的地址会被剔除
-                if (res.Ok && lines.Count > 0)
-                {
-                    bool changed = false;
-                    var order = new List<string>();
-                    var byDom = new Dictionary<string, List<string>>();
-                    var prevByDom = new Dictionary<string, List<string>>();
-                    foreach (var pl in HostsManager.ReadGhLines())
-                    {
-                        int sp1 = pl.IndexOf(' ');
-                        if (sp1 <= 0) continue;
-                        var pdom = pl.Substring(sp1 + 1).Trim();
-                        if (!prevByDom.ContainsKey(pdom)) prevByDom[pdom] = new List<string>();
-                        prevByDom[pdom].Add(pl.Substring(0, sp1));
-                    }
-                    foreach (var line in lines)
-                    {
-                        int sp0 = line.IndexOf(' ');
-                        var ip0 = line.Substring(0, sp0);
-                        var dom0 = line.Substring(sp0 + 1).Trim();
-                        if (!byDom.ContainsKey(dom0)) { byDom[dom0] = new List<string>(); order.Add(dom0); }
-                        byDom[dom0].Add(ip0);
-                    }
-
-                    var finalLines = new List<string>();
-                    r.Map.Clear();
-                    foreach (var dom in order)
-                    {
-                        var okIps = new List<string>();
-                        foreach (var ipx in byDom[dom])
-                        {
-                            var check = Probe(cfg, dom, ipx);
-                            for (int attempt = 0; attempt < 2 && !check.Ok; attempt++)
-                            {
-                                System.Threading.Thread.Sleep(1200);
-                                check = Probe(cfg, dom, ipx);
-                            }
-                            if (check.Ok) okIps.Add(ipx);
-                            else log.Write("[warn] " + dom + " -> " + ipx + " 校验未通过（" + check.Err + "）");
-                        }
-                        if (okIps.Count == 0)
-                        {
-                            // 全挂了：优先退回上轮 IP，否则保留首选（删掉只能退回被污染的 DNS）
-                            string oldIp;
-                            if (prev.TryGetValue(dom, out oldIp) && Probe(cfg, dom, oldIp).Ok) okIps.Add(oldIp);
-                            else if (byDom[dom].Count > 0) okIps.Add(byDom[dom][0]);
-                        }
-                        // 抖动时不让条目越跑越少：用本轮候选与上轮条目补齐到 githubHostsIps 条
-                        int want = Math.Max(1, cfg.Int("githubHostsIps", 3));
-                        var extra = new List<string>();
-                        foreach (var ipx in byDom[dom]) if (!okIps.Contains(ipx)) extra.Add(ipx);
-                        List<string> prevList;
-                        if (prevByDom.TryGetValue(dom, out prevList))
-                            foreach (var ipx in prevList) if (!okIps.Contains(ipx) && !extra.Contains(ipx)) extra.Add(ipx);
-                        foreach (var ipx in extra)
-                        {
-                            if (okIps.Count >= want) break;
-                            okIps.Add(ipx);
-                        }
-                        if (okIps.Count > 0) r.Map[dom] = okIps[0];
-                        if (!HostsManager.IsProxiedDomain(cfg, dom))
-                            foreach (var ipx in okIps) finalLines.Add(ipx + " " + dom);
-                    }
-
-                    if (!finalLines.SequenceEqual(lines)) changed = true;
-                    lines = finalLines;
-                    if (changed)
-                    {
-                        var res2 = HostsManager.ApplyGh(cfg, lines, log);
-                        r.HostsChanged = r.HostsChanged || res2.Changed;
-                        r.Ok = r.Ok && res2.Ok;
-                    }
-                }
-                log.Write("=== GitHub hosts 完成：可用 " + r.Map.Count + "/" + domains.Length + " 个域名 ===");
-            }
-            catch (Exception ex)
-            {
-                r.Ok = false;
-                r.Error = ex.Message;
-                log.Write("[error] GitHub hosts: " + ex.Message);
-            }
-            return r;
-        }
-
-        /// <summary>官方段位：api.github.com/meta 的 web/api/git/pages，展开成候选 IP。</summary>
-        private static List<string> FetchMeta(Config cfg, Logger log)
-        {
-            var list = new List<string>();
-            try
-            {
-                var url = cfg.Str("githubMetaUrl", "https://api.github.com/meta");
-                string body;
-                using (var http = HttpClientFactory.Create(null))
-                {
-                    http.Timeout = TimeSpan.FromSeconds(15);
-                    body = http.GetStringAsync(url).GetAwaiter().GetResult();
-                }
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var key in new[] { "web", "api", "git", "pages" })
-                {
-                    var m = Regex.Match(body, "\"" + key + "\"\\s*:\\s*\\[(?<body>[^\\]]*)\\]");
-                    if (!m.Success) continue;
-                    foreach (Match e in Regex.Matches(m.Groups["body"].Value, "\"(?<v>[^\"]+)\""))
-                    {
-                        var v = e.Groups["v"].Value;
-                        if (v.IndexOf(':') >= 0) continue; // IPv6 跳过
-                        var tmp = new List<string>();
-                        ExpandCidr(v, tmp);
-                        foreach (var ip in tmp) if (seen.Add(ip)) list.Add(ip);
-                    }
-                }
-                list = list.OrderBy(Rank).ToList();
-                log.Write("meta: " + list.Count + " 个候选（已按亚太优先排序）");
-            }
-            catch (Exception ex)
-            {
-                log.Write("[warn] 读取 GitHub meta 失败: " + ex.Message);
-            }
-            return list;
-        }
-
-        private static int Rank(string ip)
-        {
-            if (ip.StartsWith("20.6.7.")) return 0;
-            if (ip.StartsWith("20.205.243.")) return 1;
-            if (ip.StartsWith("185.199.")) return 2;
-            if (ip.StartsWith("140.82.")) return 3;
-            if (ip.StartsWith("192.30.")) return 4;
-            if (ip.StartsWith("20.")) return 5;
-            // 这两个段实测会“探测通过、真实请求挂住”，排到最后
-            if (ip.StartsWith("57.155.223.")) return 8;
-            if (ip.StartsWith("20.247.166.")) return 9;
-            return 6;
-        }
-
-        private static void ExpandCidr(string cidr, List<string> into)
-        {
-            var parts = cidr.Split('/');
-            IPAddress addr;
-            if (!IPAddress.TryParse(parts[0], out addr)) return;
-            if (addr.AddressFamily != AddressFamily.InterNetwork) return;
-            int bits = 32;
-            if (parts.Length > 1) { if (!int.TryParse(parts[1], out bits)) bits = 32; }
-            var b = addr.GetAddressBytes();
-            var v = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
-            int count = bits >= 31 ? (bits == 32 ? 1 : 2) : (1 << (32 - bits));
-            if (bits <= 22)
-            {
-                // 大段只取样：GitHub 在 /24 内的偏移固定，取常见服务的落点
-                var offs = new[] { 3, 5, 6, 9, 16, 17, 133, 153, 215 };
-                foreach (var o in offs) if (o < count) into.Add(ToIp(v + (uint)o));
-                return;
-            }
-            for (int i = 0; i < count; i++) into.Add(ToIp(v + (uint)i));
-        }
-
-        private static string ToIp(uint v)
-        {
-            return ((v >> 24) & 255) + "." + ((v >> 16) & 255) + "." + ((v >> 8) & 255) + "." + (v & 255);
-        }
-
-        /// <summary>DoH 实查该域名当前的 A 记录（cloudflare/google 在本机不可达，用国内三家兜底）。</summary>
-        /// <summary>额外 hosts 源：标准 hosts 格式（IP 域名），按域名分组；失败只记 warn。</summary>
-        internal static Dictionary<string, List<string>> FetchExtraHosts(Config cfg, Logger log)
-        {
-            var map = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            int ttlMin = Math.Max(0, cfg.Int("githubExtraCacheMinutes", 30));
-            string cachePath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "gh-extra-cache.ini");
-
-            if (ttlMin > 0 && LoadExtraCache(cachePath, ttlMin, map, log)) return map;
-
-            var urls = cfg.List("githubExtraSources", DefaultExtraSource);
-            foreach (var u in urls)
-            {
-                if (string.IsNullOrEmpty(u)) continue;
-                var got = false;
-                foreach (var cand in MirrorUrls(u))
-                {
-                    try
-                    {
-                        var text = GetText(cand, cfg.Int("githubHttpTimeoutMs", 3500) * 2);
-                        int n = 0;
-                        foreach (var line in text.Replace("\r", "").Split('\n'))
-                            if (AddHostsLine(map, line)) n += 1;
-                        got = true;
-                        log.Write("  [extra] " + cand + " 解析 " + n + " 条");
-                        break;
-                    }
-                    catch (Exception ex) { log.Write("  [warn] 额外源失败 " + cand + "：" + ex.Message); }
-                }
-                if (!got) log.Write("  [warn] 额外源全部镜像失败：" + u);
-            }
-
-            if (ttlMin > 0 && map.Count > 0) SaveExtraCache(cachePath, map, log);
-            return map;
-        }
-
-        /// <summary>解析一行 hosts：IP 域名；成功返回 true。</summary>
-        private static bool AddHostsLine(Dictionary<string, List<string>> map, string line)
-        {
-            var s = (line ?? "").Trim();
-            if (s.Length == 0 || s.StartsWith("#")) return false;
-            int hash = s.IndexOf('#');
-            if (hash > 0) s = s.Substring(0, hash).Trim();
-            var m = Regex.Match(s, @"^(?<ip>\d{1,3}(?:\.\d{1,3}){3})\s+(?<d>[^\s]+)");
-            if (!m.Success) return false;
-            var d = m.Groups["d"].Value.ToLowerInvariant();
-            List<string> list;
-            if (!map.TryGetValue(d, out list)) { list = new List<string>(); map[d] = list; }
-            var ip = m.Groups["ip"].Value;
-            if (list.Contains(ip)) return false;
-            list.Add(ip);
-            return true;
-        }
-
-        private static bool LoadExtraCache(string path, int ttlMin, Dictionary<string, List<string>> map, Logger log)
-        {
-            try
-            {
-                if (!File.Exists(path)) return false;
-                var lines = File.ReadAllLines(path, Encoding.UTF8);
-                long ticks = 0;
-                if (lines.Length == 0 || !lines[0].StartsWith("time=")) return false;
-                long.TryParse(lines[0].Substring(5).Trim(), out ticks);
-                if (ticks <= 0) return false;
-                var age = DateTime.Now - new DateTime(ticks);
-                if (age.TotalMinutes < 0 || age.TotalMinutes >= ttlMin) return false;
-                for (int i = 1; i < lines.Length; i++) AddHostsLine(map, lines[i]);
-                if (map.Count == 0) return false;
-                log.Write("  [extra] 使用本地缓存（" + map.Count + " 个域名，剩余 " + (int)(ttlMin - age.TotalMinutes) + " 分钟）");
-                return true;
-            }
-            catch { return false; }
-        }
-
-        private static void SaveExtraCache(string path, Dictionary<string, List<string>> map, Logger log)
-        {
-            try
-            {
-                var sb = new StringBuilder();
-                sb.AppendLine("time=" + DateTime.Now.Ticks);
-                foreach (var kv in map) foreach (var ip in kv.Value) sb.AppendLine(ip + " " + kv.Key);
-                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
-            }
-            catch (Exception ex) { log.Write("  [warn] 写额外源缓存失败：" + ex.Message); }
-        }
-
-        /// <summary>raw.githubusercontent.com 的地址额外尝试 jsDelivr 与自有 gh 代理。</summary>
-        private static IEnumerable<string> MirrorUrls(string url)
-        {
-            // 顺序：自有 gh 代理 → jsDelivr → 原始 raw（本机直连 raw 常超时，放最后）
-            yield return "https://gh.ifeng369.top/" + url;
-            var m = Regex.Match(url, @"^https?://raw\.githubusercontent\.com/(?<owner>[^/]+)/(?<repo>[^/]+)/(?:refs/heads/)?(?<branch>[^/]+)/(?<path>.+)$");
-            if (m.Success)
-                yield return "https://cdn.jsdelivr.net/gh/" + m.Groups["owner"].Value + "/" + m.Groups["repo"].Value +
-                             "@" + m.Groups["branch"].Value + "/" + m.Groups["path"].Value;
-            yield return url;
-        }
-
-        private static string GetText(string url, int timeoutMs)
-        {
-            using (var http = HttpClientFactory.Create(null))
-            using (var cts = new CancellationTokenSource(Math.Max(2000, timeoutMs)))
-            {
-                using (var resp = http.GetAsync(url, cts.Token).GetAwaiter().GetResult())
-                {
-                    if (!resp.IsSuccessStatusCode) throw new Exception("HTTP " + (int)resp.StatusCode);
-                    return resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                }
-            }
-        }
-
-        private static List<string> DohLookup(Config cfg, string domain, Logger log)
-        {
-            var ips = new List<string>();
-            foreach (var baseUrl in cfg.List("githubDohUrls", DefaultDoh))
-            {
-                try
-                {
-                    var url = baseUrl + (baseUrl.IndexOf('?') >= 0 ? "&" : "?") + "name=" + domain + "&type=A";
-                    using (var http = HttpClientFactory.Create(null))
-                    {
-                        http.Timeout = TimeSpan.FromSeconds(8);
-                        http.DefaultRequestHeaders.Remove("Accept");
-                        http.DefaultRequestHeaders.Add("Accept", "application/dns-json");
-                        var body = http.GetStringAsync(url).GetAwaiter().GetResult();
-                        foreach (Match m in Regex.Matches(body, "\"data\"\\s*:\\s*\"(?<ip>(?:\\d{1,3}\\.){3}\\d{1,3})\""))
-                            ips.Add(m.Groups["ip"].Value);
-                        if (ips.Count > 0)
-                        {
-                            log.Write("  DoH " + new Uri(baseUrl).Host + " " + domain + " -> " + string.Join(",", ips.ToArray()));
-                            return ips;
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    log.Write("[warn] DoH " + new Uri(baseUrl).Host + " 查询 " + domain + " 失败: " + ex.Message);
-                }
-            }
-            return ips;
-        }
-
-        /// <summary>二次确认：同一个 IP 再打一次，避免“探测通、真实请求挂住”的地址。</summary>
-        private static GhProbe ConfirmPick(Config cfg, string domain, List<GhProbe> passed, GhProbe preferred, Logger log)
-        {
-            if (preferred != null && Confirm(cfg, domain, preferred.Ip, log)) return preferred;
-            foreach (var p in passed)
-            {
-                if (preferred != null && p.Ip == preferred.Ip) continue;
-                if (Confirm(cfg, domain, p.Ip, log)) return p;
-            }
-            log.Write("[warn] " + domain + " 候选均未通过二次确认，沿用最优 " + passed[0].Ip);
-            return passed[0];
-        }
-
-        private static bool Confirm(Config cfg, string domain, string ip, Logger log)
-        {
-            System.Threading.Thread.Sleep(300);
-            var again = Probe(cfg, domain, ip);
-            if (again.Ok) return true;
-            log.Write("  [warn] " + domain + " " + ip + " 二次确认失败: " + again.Err);
-            return false;
-        }
-
-        /// <summary>长期实测可用的 GitHub 边缘 IP，作为每轮的首批候选。</summary>
-        private static readonly string[] Seeds =
-        {
-            "20.27.177.113",
-            "20.247.166.64",
-            "20.6.7.17",
-            "20.205.243.168",
-            "20.205.243.165",
-            "140.82.112.3",
-            "140.82.113.3",
-            "185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133",
-            "185.199.108.153", "185.199.109.153",
-            "185.199.108.215", "185.199.109.215",
-        };
-
-        /// <summary>分块探测，拿到 3 个可用就停（候选很多，没必要全测完）。</summary>
-        private static List<GhProbe> ProbeDomain(Config cfg, string domain, List<string> cands, int conc, Logger log)
-        {
-            var passed = new List<GhProbe>();
-            int idx = 0;
-            int chunk = Math.Max(4, conc);
-            while (idx < cands.Count && idx < 24 && passed.Count < 3)
-            {
-                var slice = cands.Skip(idx).Take(chunk).ToList();
-                idx += slice.Count;
-                var res = new List<GhProbe>();
-                Parallel.ForEach(slice, new ParallelOptions { MaxDegreeOfParallelism = conc }, delegate(string ip)
-                {
-                    var p = Probe(cfg, domain, ip);
-                    lock (res) { res.Add(p); }
-                });
-                foreach (var p in res) if (p.Ok) passed.Add(p);
-                if (passed.Count == 0 && idx >= slice.Count)
-                {
-                    var errs = res.Where(x => !x.Ok).Take(4).Select(x => x.Ip + " " + x.Err).ToArray();
-                    log.Write("  [debug] " + domain + " 前 " + idx + " 个候选全失败: " + string.Join(" | ", errs));
-                }
-            }
-            return passed.OrderBy(x => x.Score).ToList();
-        }
-
-        /// <summary>汇总每个域名的全部候选 IP（上轮 hosts / DoH / 种子 / meta 段），供界面展示。</summary>
-        internal static List<KeyValuePair<string, string>> BuildPool(Config cfg, Logger log, int perDomain)
-        {
-            var rows = new List<KeyValuePair<string, string>>();
-            var domains = cfg.List("githubDomains", DefaultDomains);
-            List<string> meta;
-            try { meta = FetchMeta(cfg, log); } catch { meta = new List<string>(); }
-            var extras = FetchExtraHosts(cfg, log);
-            var prev = HostsManager.ReadGhLines();
-            foreach (var d in domains)
-            {
-                var cands = new List<string>();
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var line in prev)
-                {
-                    int sp0 = line.IndexOf(' ');
-                    if (sp0 <= 0) continue;
-                    if (!string.Equals(line.Substring(sp0 + 1).Trim(), d, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (seen.Add(line.Substring(0, sp0))) cands.Add(line.Substring(0, sp0));
-                }
-                try { foreach (var ip in DohLookup(cfg, d, log)) if (seen.Add(ip)) cands.Add(ip); } catch { }
-                List<string> extraIps;
-                if (extras.TryGetValue(d, out extraIps)) foreach (var ip in extraIps) if (seen.Add(ip)) cands.Add(ip);
-                foreach (var ip in Seeds) if (seen.Add(ip)) cands.Add(ip);
-                foreach (var ip in meta) if (seen.Add(ip)) cands.Add(ip);
-                for (int i = 0; i < cands.Count && i < perDomain; i++)
-                    rows.Add(new KeyValuePair<string, string>(d, cands[i]));
-            }
-            return rows;
-        }
-        internal static GhProbe Probe(Config cfg, string domain, string ip)
-        {
-            var p = new GhProbe { Ip = ip, Domain = domain };
-            string path = "/";
-            string allowed = "";
-            string[] spec;
-            if (Known.TryGetValue(domain, out spec)) { path = spec[0]; allowed = spec[1]; }
-            var okCodes = new HashSet<int>();
-            foreach (var s in allowed.Split(',')) { int c; if (int.TryParse(s.Trim(), out c)) okCodes.Add(c); }
-
-            var sw = new Stopwatch();
-            try
-            {
-                using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
-                {
-                    var ar = sock.BeginConnect(ip, 443, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(cfg.Int("githubConnectTimeoutMs", 1500)))
-                        throw new TimeoutException("TCP 连接超时");
-                    sock.EndConnect(ar);
-                    int io = cfg.Int("githubHttpTimeoutMs", 3500);
-                    sock.ReceiveTimeout = io;
-                    sock.SendTimeout = io;
-
-                    using (var ns = new NetworkStream(sock, false))
-                    using (var ssl = new SslStream(ns, false))
-                    {
-                        sw.Start();
-                        // GitHub 只接受 TLS1.2+，用默认的 SslProtocols.Default（含 TLS1.0）会握手失败（SSPI 错误）
-                        ssl.AuthenticateAsClient(domain, null, SslProtocols.Tls12, false);
-                        p.TlsMs = sw.Elapsed.TotalMilliseconds;
-
-                        var req = "GET " + path + " HTTP/1.1\r\nHost: " + domain +
-                                  "\r\nUser-Agent: Mozilla/5.0 (compatible; cfip-client/1.0)\r\nAccept: */*" +
-                                  "\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
-                        var bytes = Encoding.ASCII.GetBytes(req);
-                        sw.Restart();
-                        ssl.Write(bytes, 0, bytes.Length);
-                        ssl.Flush();
-
-                        var buf = new byte[2048];
-                        var head = new StringBuilder();
-                        Exception readErr = null;
-                        while (head.Length < 4096)
-                        {
-                            int n;
-                            try { n = ssl.Read(buf, 0, buf.Length); }
-                            catch (IOException iex) { readErr = iex; break; }
-                            if (n <= 0) break;
-                            if (p.TtfbMs == 0) p.TtfbMs = sw.Elapsed.TotalMilliseconds;
-                            head.Append(Encoding.ASCII.GetString(buf, 0, n));
-                            if (head.ToString().IndexOf("\r\n\r\n", StringComparison.Ordinal) >= 0) break;
-                        }
-
-                        var text = head.ToString();
-                        int code = 0;
-                        var mStatus = Regex.Match(text, @"^HTTP/\d(?:\.\d)?\s+(?<c>\d{3})");
-                        if (mStatus.Success) int.TryParse(mStatus.Groups["c"].Value, out code);
-                        if (code == 0)
-                            throw new Exception("无 HTTP 响应（读到 " + head.Length + " 字符" +
-                                (readErr != null ? "，读异常 " + readErr.Message : "") +
-                                "，首段 " + (text.Length > 0 ? text.Substring(0, Math.Min(48, text.Length)).Replace("\r", "\\r").Replace("\n", "\\n") : "空") + "）");
-                        if (okCodes.Count > 0 && !okCodes.Contains(code)) throw new Exception("HTTP " + code);
-
-                        // 200 时把响应体也读完：能连上但传一半被掐的地址在这里暴露
-                        if (code == 200)
-                        {
-                            int headEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-                            long bodyBytes = Math.Max(0, text.Length - (headEnd + 4));
-                            long declared = -1;
-                            var mlen = Regex.Match(text, @"(?im)^Content-Length:\s*(?<n>\d+)");
-                            if (mlen.Success) long.TryParse(mlen.Groups["n"].Value, out declared);
-                            sock.ReceiveTimeout = Math.Max(io, 8000);
-                            var rbuf = new byte[8192];
-                            while (bodyBytes < 262144)
-                            {
-                                int n;
-                                try { n = ssl.Read(rbuf, 0, rbuf.Length); }
-                                catch (IOException) { break; }
-                                if (n <= 0) break;
-                                bodyBytes += n;
-                                if (declared >= 0 && bodyBytes >= declared) break;
-                            }
-                            if (bodyBytes == 0) throw new Exception("响应体为空");
-                            if (declared > 0 && declared <= 262144 && bodyBytes < declared)
-                                throw new Exception("响应体截断 " + bodyBytes + "/" + declared);
-                            p.Bytes = bodyBytes;
-                        }
-                        p.Ok = true;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                p.Ok = false;
-                p.Err = ex.Message + (ex.InnerException != null ? " / " + ex.InnerException.Message : "");
-            }
-            return p;
-        }
-    }
-
-    /// <summary>开机启动：写 HKCU\Software\Microsoft\Windows\CurrentVersion\Run（不用计划任务）。</summary>
     internal static class StartupManager
     {
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -2736,7 +2059,7 @@ namespace CfipClient
         private readonly DataGridView _grid = new DataGridView();
         private readonly Button _btnRun = new Button();
         private readonly Button _btnProbe = new Button();
-        private readonly Button _btnGhHosts = new Button();
+        private readonly CheckBox _chkProxy = new CheckBox();
         private readonly Button _btnConfig = new Button();
         private readonly Button _btnLogs = new Button();
         private readonly Button _btnHosts = new Button();
@@ -2779,21 +2102,6 @@ namespace CfipClient
             top.Controls.Add(_lblIp);
             top.Controls.Add(_lblInfo);
 
-            var topRight = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Right,
-                Width = 152,
-                FlowDirection = FlowDirection.RightToLeft,
-                WrapContents = false,
-                Padding = new Padding(0, 4, 0, 0)
-            };
-            _btnGhHosts.Text = "GitHub 代理";
-            _btnGhHosts.Size = new Size(140, 32);
-            _btnGhHosts.Margin = new Padding(0);
-            _btnGhHosts.Click += BtnGhHostsClick;
-            topRight.Controls.Add(_btnGhHosts);
-            top.Controls.Add(topRight);
-
             var bottom = new Panel { Dock = DockStyle.Bottom, Height = 230, Padding = new Padding(12, 6, 12, 10) };
 
             var bars = new FlowLayoutPanel
@@ -2805,14 +2113,14 @@ namespace CfipClient
                 Padding = new Padding(0)
             };
 
-            _btnRun.Text = "立即检测并发布";
-            _btnRun.Size = new Size(140, 32);
+            _btnRun.Text = "检测并发布";
+            _btnRun.Size = new Size(104, 32);
             _btnRun.Margin = new Padding(0, 0, 8, 0);
-            _btnProbe.Text = "只检测不发布";
-            _btnProbe.Size = new Size(120, 32);
+            _btnProbe.Text = "检测";
+            _btnProbe.Size = new Size(72, 32);
             _btnProbe.Margin = new Padding(0, 0, 8, 0);
-            _btnConfig.Text = "打开配置";
-            _btnConfig.Size = new Size(90, 32);
+            _btnConfig.Text = "配置";
+            _btnConfig.Size = new Size(72, 32);
             _btnConfig.Margin = new Padding(0, 0, 8, 0);
             _btnLogs.Text = "打开日志";
             _btnLogs.Size = new Size(90, 32);
@@ -2823,13 +2131,19 @@ namespace CfipClient
 
             _chkStartup.Text = "开机启动";
             _chkStartup.AutoSize = true;
-            _chkStartup.Margin = new Padding(4, 9, 0, 0);
+            _chkStartup.Margin = new Padding(4, 9, 8, 0);
             _chkStartup.Checked = StartupManager.IsEnabled();
             _chkStartup.Click += BtnStartupClick;
 
+            _chkProxy.Text = "GitHub代理";
+            _chkProxy.AutoSize = true;
+            _chkProxy.Margin = new Padding(0, 9, 0, 0);
+            _chkProxy.Checked = _cfg.Bool("githubWebProxy", false);
+            _chkProxy.Click += BtnProxyClick;
+
             _btnRun.Click += BtnRunClick;
             _btnProbe.Click += BtnProbeClick;
-            _btnConfig.Click += delegate { Process.Start("notepad.exe", _cfg.Path); };
+            _btnConfig.Click += delegate { OpenConfig(); };
             _btnLogs.Click += delegate { Process.Start("explorer.exe", Path.GetDirectoryName(_logPath())); };
             _btnHosts.Click += delegate { Process.Start("notepad.exe", HostsManager.HostsPath); };
 
@@ -2839,6 +2153,7 @@ namespace CfipClient
             bars.Controls.Add(_btnLogs);
             bars.Controls.Add(_btnHosts);
             bars.Controls.Add(_chkStartup);
+            bars.Controls.Add(_chkProxy);
 
             _txtLog.Multiline = true;
             _txtLog.ScrollBars = ScrollBars.Vertical;
@@ -2908,6 +2223,8 @@ namespace CfipClient
                 FitGridColumns();
                 LoadState();
                 ScheduleNext();
+                RefreshPublishButton();
+                if (_cfg.Bool("githubWebProxy", false)) StartProxy(false);
                 if (_cfg.Bool("startMinimized", false))
                 {
                     WindowState = FormWindowState.Minimized;
@@ -2943,8 +2260,8 @@ namespace CfipClient
             var menu = new ContextMenuStrip();
             menu.Items.Add("显示主界面", null, delegate { ShowMain(); });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("立即检测并发布", null, delegate { RunCycle(true); });
-            menu.Items.Add("只检测不发布", null, delegate { RunCycle(false); });
+            menu.Items.Add("检测并发布", null, delegate { RunCycle(true); });
+            menu.Items.Add("检测", null, delegate { RunCycle(false); });
             menu.Items.Add("打开日志目录", null, delegate { Process.Start("explorer.exe", Path.GetDirectoryName(_logPath())); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, delegate { ExitApp(); });
@@ -2989,6 +2306,7 @@ namespace CfipClient
         {
             if (_reallyExit)
             {
+                try { GitHubWebProxy.Stop(_cfg, _log); } catch { }
                 return;
             }
             // 点 X 不退出，收进托盘继续按小时运行
@@ -3051,23 +2369,75 @@ namespace CfipClient
             }
         }
 
-        private void BtnGhHostsClick(object sender, EventArgs e)
+        private void RefreshPublishButton()
         {
-            try
+            bool ok = _cfg.Token.Length > 0
+                      && _cfg.Str("repoOwner", "").Length > 0
+                      && _cfg.Str("repoName", "").Length > 0;
+            _btnRun.Visible = ok;
+            if (!ok) _log.Write("[config] 未配置 PAT 或发布仓库，已隐藏「检测并发布」按钮");
+        }
+
+        private void OpenConfig()
+        {
+            using (var dlg = new SettingsForm(_cfg, _log))
             {
-                var exe = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "gh-proxy.exe");
-                if (!File.Exists(exe))
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                RefreshPublishButton();
+                _log.Write("[config] 配置已保存: " + _cfg.Path);
+                if (dlg.ProxyChanged && _chkProxy.Checked)
                 {
-                    MessageBox.Show(this, "未找到 gh-proxy.exe（应与本程序放在同一目录）。", "GitHub 代理",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
+                    StopProxy();
+                    StartProxy(false);
                 }
-                Process.Start(exe, "--from-cfip");
             }
-            catch (Exception ex)
+        }
+
+        private void BtnProxyClick(object sender, EventArgs e)
+        {
+            bool want = _chkProxy.Checked;
+            _cfg.Set("githubWebProxy", want ? "true" : "false");
+            try { _cfg.Save(); } catch { }
+            if (want) StartProxy(true); else StopProxy();
+        }
+
+        private void StartProxy(bool userInitiated)
+        {
+            if (GitHubWebProxy.IsRunning)
             {
-                MessageBox.Show(this, ex.Message, "GitHub 代理", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                _chkProxy.Checked = true;
+                return;
             }
+            Task.Factory.StartNew(delegate
+            {
+                bool ok = false;
+                string err = null;
+                try { ok = GitHubWebProxy.Start(_cfg, _log); }
+                catch (Exception ex) { err = ex.Message; }
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        _chkProxy.Checked = ok;
+                        if (!ok)
+                        {
+                            _log.Write("[webproxy] 启动失败" + (err == null ? "" : ": " + err));
+                            if (userInitiated)
+                                MessageBox.Show(this, "GitHub 代理启动失败" + (err == null ? "" : "：" + err),
+                                    "GitHub 代理", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                        else _log.Write("[webproxy] 代理已启动");
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void StopProxy()
+        {
+            try { GitHubWebProxy.Stop(_cfg, _log); }
+            catch (Exception ex) { _log.Write("[webproxy] 停止失败: " + ex.Message); }
         }
 
         private void RunCycle(bool publish)
@@ -3215,7 +2585,6 @@ namespace CfipClient
             var once = args.Any(a => string.Equals(a, "--once", StringComparison.OrdinalIgnoreCase));
             var dry = args.Any(a => string.Equals(a, "--dry-run", StringComparison.OrdinalIgnoreCase));
             var noHosts = args.Any(a => string.Equals(a, "--no-hosts", StringComparison.OrdinalIgnoreCase));
-            var ghOnly = args.Any(a => string.Equals(a, "--gh", StringComparison.OrdinalIgnoreCase));
 
             // 探测是阻塞式 TLS 握手，并发 = 线程数；不抬高线程池下限会被限流成“假超时”
             int conc = Math.Max(32, cfg.Int("concurrency", 32));
@@ -3223,18 +2592,6 @@ namespace CfipClient
             ThreadPool.GetMinThreads(out minThreads, out minIo);
             ThreadPool.SetMinThreads(Math.Max(minThreads, conc + 32), Math.Max(minIo, conc + 32));
             ServicePointManager.DefaultConnectionLimit = Math.Max(ServicePointManager.DefaultConnectionLimit, conc + 16);
-
-            if (ghOnly)
-            {
-                AttachConsole(-1);
-                var g = GitHubHosts.Run(cfg, log);
-                Console.WriteLine("");
-                Console.WriteLine("[gh] ok=" + g.Ok + " domains=" + g.Map.Count + "/" + g.Domains +
-                                  " changed=" + g.HostsChanged + " msg=" + g.Message);
-                foreach (var kv in g.Map) Console.WriteLine("  " + kv.Value + " " + kv.Key);
-                if (!g.Ok) Console.WriteLine("[error] " + g.Error);
-                return g.Ok ? 0 : 2;
-            }
 
             if (once || dry)
             {
@@ -3311,5 +2668,297 @@ internal static class AppIcon
         try { _main = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         if (_main == null) _main = SystemIcons.Application;
         return _main;
+    }
+}
+
+namespace CfipClient
+{
+    // 界面化配置：常用项直接在窗口里改，代理设置单独弹窗
+    internal class SettingsForm : Form
+    {
+        private readonly Config _cfg;
+        private readonly Logger _log;
+        private readonly List<KeyValuePair<string, Control>> _edits = new List<KeyValuePair<string, Control>>();
+        private TextBox _txtSource;
+        private TextBox _txtToken;
+        public bool ProxyChanged { get; private set; }
+
+        public SettingsForm(Config cfg, Logger log)
+        {
+            _cfg = cfg;
+            _log = log;
+
+            Text = "配置";
+            ClientSize = new Size(566, 640);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            try { Icon = AppIcon.Load(); } catch { }
+
+            var panel = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+
+            int y = 12;
+            AddRow(panel, ref y, "发布仓库 owner", _cfg.Str("repoOwner", ""), "repoOwner", false, false);
+            AddRow(panel, ref y, "发布仓库 name", _cfg.Str("repoName", ""), "repoName", false, false);
+            AddRow(panel, ref y, "分支", _cfg.Str("repoBranch", "main"), "repoBranch", false, false);
+            AddRow(panel, ref y, "文件路径", _cfg.Str("repoPath", "best-cf-ip.txt"), "repoPath", false, false);
+            _txtToken = AddRow(panel, ref y, "PAT（留空不修改）", "", null, false, true);
+
+            _txtSource = AddRow(panel, ref y, "数据源（每行一个）",
+                string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, true, false);
+
+            AddRow(panel, ref y, "探测域名", _cfg.Str("probeHost", ""), "probeHost", false, false);
+            AddRow(panel, ref y, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", false, false);
+            AddRow(panel, ref y, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", false, false);
+            AddRow(panel, ref y, "定时（分钟）", _cfg.Str("intervalMinutes", "60"), "intervalMinutes", false, false);
+
+            AddCheck(panel, ref y, "写 hosts", "hostsEnabled");
+            AddCheck(panel, ref y, "校验 hosts", "hostsVerify");
+
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(14, 8, 14, 8) };
+
+            var btnProxy = new Button();
+            btnProxy.Text = "代理设置…";
+            btnProxy.Size = new Size(104, 30);
+            btnProxy.Location = new Point(14, 9);
+            btnProxy.Click += delegate
+            {
+                using (var dlg = new ProxySettingsForm(_cfg, _log))
+                {
+                    if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                    ProxyChanged = true;
+                    try { _log.Write("[设置] 代理模式 " + dlg.Mode + "，勾选域名 " + dlg.SelectedCount + " 个"); } catch { }
+                }
+            };
+            bottom.Controls.Add(btnProxy);
+
+            var ok = new Button();
+            ok.Text = "保存";
+            ok.Size = new Size(88, 30);
+            ok.Location = new Point(370, 9);
+            ok.Click += delegate { SaveAll(); };
+            bottom.Controls.Add(ok);
+
+            var cancel = new Button();
+            cancel.Text = "取消";
+            cancel.Size = new Size(88, 30);
+            cancel.Location = new Point(464, 9);
+            cancel.DialogResult = DialogResult.Cancel;
+            bottom.Controls.Add(cancel);
+
+            Controls.Add(panel);
+            Controls.Add(bottom);
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        private TextBox AddRow(Panel panel, ref int y, string label, string value, string key, bool multi, bool password)
+        {
+            var lbl = new Label();
+            lbl.Text = label;
+            lbl.AutoSize = false;
+            lbl.Location = new Point(14, y + 4);
+            lbl.Size = new Size(150, 20);
+            panel.Controls.Add(lbl);
+
+            var tb = new TextBox();
+            tb.Text = value;
+            tb.Location = new Point(170, y);
+            tb.Size = new Size(364, multi ? 66 : 22);
+            if (multi)
+            {
+                tb.Multiline = true;
+                tb.ScrollBars = ScrollBars.Vertical;
+                tb.AcceptsReturn = true;
+            }
+            if (password) tb.UseSystemPasswordChar = true;
+            panel.Controls.Add(tb);
+            if (key != null) _edits.Add(new KeyValuePair<string, Control>(key, tb));
+            y += multi ? 74 : 30;
+            return tb;
+        }
+
+        private void AddCheck(Panel panel, ref int y, string label, string key)
+        {
+            var chk = new CheckBox();
+            chk.Text = label;
+            chk.AutoSize = true;
+            chk.Location = new Point(170, y + 2);
+            chk.Checked = _cfg.Bool(key, false);
+            panel.Controls.Add(chk);
+            _edits.Add(new KeyValuePair<string, Control>(key, chk));
+            y += 28;
+        }
+
+        private void SaveAll()
+        {
+            try
+            {
+                foreach (var kv in _edits)
+                {
+                    var tb = kv.Value as TextBox;
+                    if (tb != null) { _cfg.Set(kv.Key, tb.Text.Trim()); continue; }
+                    var cb = kv.Value as CheckBox;
+                    if (cb != null) _cfg.Set(kv.Key, cb.Checked ? "true" : "false");
+                }
+
+                var src = new List<string>();
+                foreach (var line in _txtSource.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var s = line.Trim();
+                    if (s.Length > 0) src.Add(s);
+                }
+                if (src.Count > 0) _cfg.Set("sourceUrls", string.Join("|", src.ToArray()));
+
+                var token = _txtToken.Text.Trim();
+                if (token.Length > 0) _cfg.Token = token;
+
+                _cfg.Save();
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "保存失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+    }
+
+    // 代理域名勾选 / 模式 / 系统代理
+    internal class ProxySettingsForm : Form
+    {
+        private readonly Config _cfg;
+        private readonly CheckedListBox _list = new CheckedListBox();
+        private readonly ComboBox _mode = new ComboBox();
+        private readonly CheckBox _chkSystem = new CheckBox();
+        private readonly Label _lblPac = new Label();
+        private static readonly string[] ModeKeys = { "pac", "hosts", "both" };
+
+        public string Mode { get; private set; }
+
+        public bool UseSystemProxy { get { return _chkSystem.Checked; } }
+
+        public int SelectedCount
+        {
+            get
+            {
+                int n = 0;
+                foreach (var o in _list.CheckedItems) n++;
+                return n;
+            }
+        }
+
+        public ProxySettingsForm(Config cfg, Logger log)
+        {
+            _cfg = cfg;
+            Text = "代理设置";
+            ClientSize = new Size(452, 496);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            try { Icon = AppIcon.Load(); } catch { }
+
+            var lbl = new Label();
+            lbl.Text = "勾选的域名走代理（经 gh.ifeng369.top），不勾选的走直连：";
+            lbl.AutoSize = true;
+            lbl.Location = new Point(14, 12);
+            Controls.Add(lbl);
+
+            var active = GitHubWebProxy.ActiveDomains(cfg);
+            foreach (var d in GitHubWebProxy.Known)
+            {
+                bool on = active.Contains(d.ToLowerInvariant());
+                _list.Items.Add(d, on);
+            }
+            _list.Location = new Point(14, 38);
+            _list.Size = new Size(424, 250);
+            _list.CheckOnClick = true;
+            _list.Font = new Font("Consolas", 9F);
+            Controls.Add(_list);
+
+            var btnAll = new Button();
+            btnAll.Text = "全选";
+            btnAll.Size = new Size(72, 28);
+            btnAll.Location = new Point(14, 296);
+            btnAll.Click += delegate
+            {
+                for (int i = 0; i < _list.Items.Count; i++) _list.SetItemChecked(i, true);
+            };
+            Controls.Add(btnAll);
+
+            var btnNone = new Button();
+            btnNone.Text = "全不选";
+            btnNone.Size = new Size(72, 28);
+            btnNone.Location = new Point(94, 296);
+            btnNone.Click += delegate
+            {
+                for (int i = 0; i < _list.Items.Count; i++) _list.SetItemChecked(i, false);
+            };
+            Controls.Add(btnNone);
+
+            var lblMode = new Label();
+            lblMode.Text = "模式";
+            lblMode.AutoSize = true;
+            lblMode.Location = new Point(14, 340);
+            Controls.Add(lblMode);
+
+            _mode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _mode.Items.Add("pac（不改 hosts，走系统代理/PAC）");
+            _mode.Items.Add("hosts（把域名指向 127.0.0.1）");
+            _mode.Items.Add("both（两者都用）");
+            _mode.Location = new Point(66, 336);
+            _mode.Size = new Size(372, 24);
+            var cur = Array.IndexOf(ModeKeys, GitHubWebProxy.Mode(cfg));
+            _mode.SelectedIndex = cur < 0 ? 0 : cur;
+            Controls.Add(_mode);
+
+            _chkSystem.Text = "同时设置 Windows 系统代理（浏览器走 PAC）";
+            _chkSystem.AutoSize = true;
+            _chkSystem.Location = new Point(14, 366);
+            _chkSystem.Checked = cfg.Bool("githubWebProxySystemProxy", true);
+            Controls.Add(_chkSystem);
+
+            _lblPac.AutoSize = true;
+            _lblPac.ForeColor = SystemColors.GrayText;
+            _lblPac.Location = new Point(14, 392);
+            _lblPac.Text = "PAC 地址: " + GitHubWebProxy.PacUrl(cfg);
+            Controls.Add(_lblPac);
+
+            var ok = new Button();
+            ok.Text = "确定";
+            ok.Size = new Size(80, 30);
+            ok.Location = new Point(268, 430);
+            ok.Click += delegate
+            {
+                var picked = new List<string>();
+                foreach (var o in _list.CheckedItems) picked.Add(o.ToString());
+                _cfg.Set("githubProxyDomains", string.Join("|", picked.ToArray()));
+                Mode = ModeKeys[Math.Max(0, _mode.SelectedIndex)];
+                _cfg.Set("githubWebProxyMode", Mode);
+                _cfg.Set("githubWebProxySystemProxy", _chkSystem.Checked ? "true" : "false");
+                try { _cfg.Save(); } catch (Exception ex) { try { log.Write("[设置] 保存失败: " + ex.Message); } catch { } }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Controls.Add(ok);
+
+            var cancel = new Button();
+            cancel.Text = "取消";
+            cancel.Size = new Size(80, 30);
+            cancel.Location = new Point(358, 430);
+            cancel.DialogResult = DialogResult.Cancel;
+            Controls.Add(cancel);
+
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
     }
 }
