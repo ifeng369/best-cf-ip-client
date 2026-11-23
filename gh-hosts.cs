@@ -69,6 +69,11 @@ namespace CfipClient
         private readonly bool _fromCfip;
         private bool _reallyExit;
         private readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
+        private readonly Label _lblState = new Label();
+        private readonly Label _lblNext = new Label();
+        private readonly System.Windows.Forms.Timer _tick = new System.Windows.Forms.Timer();
+        private int _ghMin;
+        private DateTime _nextRun = DateTime.MinValue;
         private bool _busy;
         private bool _detecting;
         private int _measureCount;
@@ -162,8 +167,20 @@ namespace CfipClient
             bottom.Controls.Add(_chkStartup);
             bottom.Controls.Add(_lblStatus);
 
+            var top = new Panel { Dock = DockStyle.Top, Height = 62, Padding = new Padding(12, 8, 12, 4) };
+            _lblState.AutoSize = true;
+            _lblState.Location = new Point(12, 8);
+            _lblState.Text = "状态: 就绪";
+            _lblNext.AutoSize = true;
+            _lblNext.Location = new Point(12, 34);
+            _lblNext.ForeColor = SystemColors.GrayText;
+            _lblNext.Text = "下次运行: —";
+            top.Controls.Add(_lblState);
+            top.Controls.Add(_lblNext);
+
             Controls.Add(_grid);
             Controls.Add(bottom);
+            Controls.Add(top);
 
             if (!fromCfip)
             {
@@ -186,14 +203,44 @@ namespace CfipClient
             Load += delegate
             {
                 RefreshList();
-                int ghMin = _cfg.Int("githubHostsRefreshMinutes", 5);
-                if (_cfg.Bool("githubAutoUpdate", true) && ghMin > 0)
+                _ghMin = _cfg.Int("githubHostsRefreshMinutes", 5);
+                if (_cfg.Bool("githubAutoUpdate", true) && _ghMin > 0)
                 {
-                    _timer.Interval = Math.Max(1, ghMin) * 60000;
-                    _timer.Tick += delegate { if (!_busy) RunUpdate(); };
+                    _nextRun = DateTime.Now.AddMinutes(Math.Max(1, _ghMin));
+                    _timer.Interval = Math.Max(1, _ghMin) * 60000;
+                    _timer.Tick += delegate
+                    {
+                        _nextRun = DateTime.Now.AddMinutes(Math.Max(1, _ghMin));
+                        UpdateNextLabel();
+                        if (!_busy) RunUpdate();
+                        else _log.Write("[gh] 定时到点但正在检测，跳过本次");
+                    };
                     _timer.Start();
                 }
+                _tick.Interval = 1000;
+                _tick.Tick += delegate { UpdateNextLabel(); };
+                _tick.Start();
+                UpdateNextLabel();
             };
+        }
+
+        private void UpdateNextLabel()
+        {
+            if (_ghMin <= 0 || !_cfg.Bool("githubAutoUpdate", true))
+            {
+                _lblNext.Text = "下次运行: 已关闭";
+                return;
+            }
+            var left = _nextRun - DateTime.Now;
+            if (left.TotalSeconds <= 0) { _lblNext.Text = "下次运行: 即将执行"; return; }
+            _lblNext.Text = "下次运行: " + _nextRun.ToString("HH:mm:ss") +
+                            "（还有 " + (int)left.TotalMinutes + " 分 " + left.Seconds + " 秒）";
+        }
+
+        private void SetState(string text, Color color)
+        {
+            _lblState.Text = "状态: " + text;
+            _lblState.ForeColor = color;
         }
 
         // ---------- 托盘 ----------
@@ -428,6 +475,7 @@ namespace CfipClient
                 }
             }
             _detecting = filter.Count == 0;
+            if (filter.Count == 0) SetState("正在检测延迟…", SystemColors.ControlText);
             _measureCount += 1;
             _btnUpdate.Enabled = false;
 
@@ -486,6 +534,7 @@ namespace CfipClient
                         SaveCache(SnapshotRows());
                         ApplyBestByLatency(res);
                         _lastMeasureEnd = DateTime.Now;
+                        if (filter.Count == 0) SetState("就绪（共 " + _grid.Rows.Count + " 条）", Color.FromArgb(20, 130, 60));
                         _measureCount = Math.Max(0, _measureCount - 1);
                         if (_measureCount == 0) { _detecting = false; _btnUpdate.Enabled = !_busy; }
                     }));
@@ -667,6 +716,7 @@ namespace CfipClient
             _btnUpdate.Enabled = false;
             _detecting = true;
             MarkAllDetecting();
+            SetState("检测中…", SystemColors.ControlText);
             _lblStatus.Text = "检测中…";
             Task.Factory.StartNew(delegate
             {
@@ -685,6 +735,10 @@ namespace CfipClient
                         _lblStatus.Text = r.Ok
                             ? "可用 " + r.Map.Count + "/" + r.Domains + " 个域名" + (r.HostsChanged ? "（已写入 hosts）" : "（无变化）")
                             : "检测失败: " + r.Error;
+                        SetState(r.Ok
+                            ? "就绪（可用 " + r.Map.Count + "/" + r.Domains + " 个域名）"
+                            : "失败: " + r.Error,
+                            r.Ok ? Color.FromArgb(20, 130, 60) : Color.FromArgb(192, 57, 43));
                     }));
                 }
                 catch { }
