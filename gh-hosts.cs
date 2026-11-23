@@ -105,6 +105,7 @@ namespace CfipClient
             _grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(0);
             _grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
             _grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 249, 251);
+            _grid.CellDoubleClick += GridCellDoubleClick;
             _grid.RowTemplate.Height = _grid.Font.Height + 12;
             _grid.ColumnHeadersDefaultCellStyle.Font =
                 new Font(_grid.Font.FontFamily, _grid.Font.Size, FontStyle.Bold);
@@ -329,6 +330,27 @@ namespace CfipClient
                 }
                 catch { }
             });
+        }
+
+        private void GridCellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex != 1) return;
+            var dom = Convert.ToString(_grid.Rows[e.RowIndex].Cells[1].Value);
+            if (string.IsNullOrEmpty(dom)) return;
+            DetectDomain(dom);
+        }
+
+        /// <summary>只重测某个域名组下的全部 IP。</summary>
+        private void DetectDomain(string dom)
+        {
+            if (_busy || _measureCount > 0) { _log.Write("[gh] 正在检测中，忽略本次重测：" + dom); return; }
+            var only = new List<string[]>();
+            foreach (DataGridViewRow r in _grid.Rows)
+                if (string.Equals(Convert.ToString(r.Cells[1].Value), dom, StringComparison.OrdinalIgnoreCase))
+                    only.Add(new[] { Convert.ToString(r.Cells[2].Value), dom });
+            if (only.Count == 0) return;
+            _log.Write("[gh] 重测域名组：" + dom + "（" + only.Count + " 条）");
+            MeasureLatency(only);
         }
 
         private void MeasureLatency()
