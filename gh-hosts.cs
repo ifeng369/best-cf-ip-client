@@ -67,6 +67,7 @@ namespace CfipClient
         private readonly Label _lblStatus = new Label();
         private readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
         private bool _busy;
+        private bool _detecting;
 
         private static readonly string[] Cols = { "序号", "域名", "IP", "延迟", "状态" };
         private static readonly int[] Weights = { 8, 34, 22, 16, 12 };
@@ -250,6 +251,8 @@ namespace CfipClient
                 string ip = r[0], dom = r[1];
                 string lat = r.Length > 2 ? r[2] : "";
                 if (lat.Length == 0) lat = "…";
+                bool detecting = _detecting;
+                if (detecting) lat = "检测中";
 
                 int di;
                 if (!domOrder.TryGetValue(dom, out di)) { domCount += 1; di = domCount; domOrder[dom] = di; }
@@ -260,6 +263,7 @@ namespace CfipClient
 
                 bool valid = active.Contains(ip + "|" + dom);
                 int idx = _grid.Rows.Add(di + "." + n, dom, ip, lat, valid ? "有效" : "");
+                if (detecting) _grid.Rows[idx].Cells[3].Style.ForeColor = Color.FromArgb(230, 126, 34);
                 if (valid) _grid.Rows[idx].Cells[4].Style.ForeColor = Color.FromArgb(20, 130, 60);
             }
             _grid.ResumeLayout();
@@ -452,9 +456,7 @@ namespace CfipClient
                     var next = new List<string>();
                     foreach (var kv in cands)
                         if (!next.Contains(kv.Key) && next.Count < keep) next.Add(kv.Key);
-                    foreach (var ip in cur)
-                        if (!next.Contains(ip) && next.Count < keep) next.Add(ip);
-                    if (next.Count == 0) next = cur;
+                    if (next.Count == 0) _log.Write("[gh] " + d + " 本轮无可用 IP，从 hosts 剔除");
                     if (!next.SequenceEqual(cur, StringComparer.OrdinalIgnoreCase)) changed = true;
                     foreach (var ip in next) outLines.Add(ip + " " + d);
                 }
@@ -462,6 +464,11 @@ namespace CfipClient
                 if (okCount == 0)
                 {
                     _log.Write("[gh] 按延迟排序：本轮全部探测失败，hosts 保持不变");
+                    return;
+                }
+                if (outLines.Count == 0)
+                {
+                    _log.Write("[gh] 全部域名无可用 IP，hosts 保持不变");
                     return;
                 }
                 if (!changed)
@@ -516,6 +523,8 @@ namespace CfipClient
             if (_busy) return;
             _busy = true;
             _btnUpdate.Enabled = false;
+            _detecting = true;
+            MarkAllDetecting();
             _lblStatus.Text = "检测中…";
             Task.Factory.StartNew(delegate
             {
@@ -529,6 +538,7 @@ namespace CfipClient
                     {
                         _busy = false;
                         _btnUpdate.Enabled = true;
+                        _detecting = false;
                         RefreshList();
                         _lblStatus.Text = r.Ok
                             ? "可用 " + r.Map.Count + "/" + r.Domains + " 个域名" + (r.HostsChanged ? "（已写入 hosts）" : "（无变化）")
