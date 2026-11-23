@@ -65,6 +65,9 @@ namespace CfipClient
         private readonly Button _btnHostsFile = new Button();
         private readonly CheckBox _chkStartup = new CheckBox();
         private readonly Label _lblStatus = new Label();
+        private readonly NotifyIcon _tray = new NotifyIcon();
+        private readonly bool _fromCfip;
+        private bool _reallyExit;
         private readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
         private bool _busy;
         private bool _detecting;
@@ -80,6 +83,7 @@ namespace CfipClient
         {
             _cfg = cfg;
             _log = log;
+            _fromCfip = fromCfip;
 
             Text = "GitHub Hosts 直连";
             ClientSize = new Size(880, 580);
@@ -161,6 +165,24 @@ namespace CfipClient
             Controls.Add(_grid);
             Controls.Add(bottom);
 
+            if (!fromCfip)
+            {
+                var menu = new ContextMenuStrip();
+                menu.Items.Add("显示主界面", null, delegate { ShowFromTray(); });
+                menu.Items.Add("检测", null, delegate { ShowFromTray(); if (!_busy) RunUpdate(); });
+                menu.Items.Add("打开 hosts", null, delegate
+                {
+                    try { System.Diagnostics.Process.Start("notepad.exe", HostsManager.HostsPath); } catch { }
+                });
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add("退出", null, delegate { _reallyExit = true; Close(); });
+                _tray.Icon = AppIcon.Load();
+                _tray.Text = "GitHub Hosts 直连";
+                _tray.ContextMenuStrip = menu;
+                _tray.DoubleClick += delegate { ShowFromTray(); };
+                _tray.Visible = true;
+            }
+
             Load += delegate
             {
                 RefreshList();
@@ -172,6 +194,27 @@ namespace CfipClient
                     _timer.Start();
                 }
             };
+        }
+
+        // ---------- 托盘 ----------
+
+        private void ShowFromTray()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_fromCfip && !_reallyExit)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            _tray.Visible = false;
+            base.OnFormClosing(e);
         }
 
         // ---------- 缓存 ----------
@@ -340,7 +383,6 @@ namespace CfipClient
             DetectDomain(dom);
         }
 
-        /// <summary>只重测某个域名组下的全部 IP。</summary>
         private void DetectDomain(string dom)
         {
             if (_busy || _measureCount > 0) { _log.Write("[gh] 正在检测中，忽略本次重测：" + dom); return; }
