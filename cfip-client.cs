@@ -2305,6 +2305,8 @@ namespace CfipClient
                     sb.Append(forward.ToString());
                     sb.Append("Connection: close\r\n\r\n");
 
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
                     using (var tcp = new TcpClient())
                     {
                         tcp.Connect(upHost, 443);
@@ -2323,6 +2325,19 @@ namespace CfipClient
                             var resHeadText = Encoding.ASCII.GetString(resHeadBytes);
                             var stm = Regex.Match(resHeadText, "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
                             if (stm.Success) logStatus = stm.Groups["c"].Value;
+                            if (stm.Success && attempt < 2 &&
+                                (logStatus == "403" || logStatus == "429" || logStatus == "502" || logStatus == "503"))
+                            {
+                                _log.Write("[webproxy] 上游 " + logStatus + "，重试第 " + (attempt + 2) + " 次: " + logHost + logTarget);
+                                Thread.Sleep(600);
+                                continue;
+                            }
+                            if (logStatus == "403")
+                            {
+                                var dbg = sb.ToString().Replace("\r\n", " | ");
+                                if (dbg.Length > 700) dbg = dbg.Substring(0, 700);
+                                _log.Write("[webproxy][dbg] 403 上游请求头: " + dbg);
+                            }
                             var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
                             ssl.Write(resOut, 0, resOut.Length);
                             ssl.Flush();
@@ -2337,6 +2352,8 @@ namespace CfipClient
                                 Interlocked.Add(ref TotalBytes, n2);
                             }
                         }
+                    }
+                    break;
                     }
                 }
             }
