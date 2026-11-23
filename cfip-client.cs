@@ -1720,16 +1720,7 @@ namespace CfipClient
             "www.github.com",
             "api.github.com",
             "codeload.github.com",
-            "gist.github.com",
-            "raw.githubusercontent.com",
-            "objects.githubusercontent.com",
-            "gist.githubusercontent.com",
-            "avatars.githubusercontent.com",
-            "camo.githubusercontent.com",
-            "media.githubusercontent.com",
-            "user-images.githubusercontent.com",
-            "private-user-images.githubusercontent.com",
-            "github.githubassets.com"
+            "gist.github.com"
         };
 
         public static bool Covers(string domain)
@@ -1881,7 +1872,7 @@ namespace CfipClient
                 using (client)
                 using (var ssl = new SslStream(client.GetStream(), false))
                 {
-                    ssl.AuthenticateAsServer(_leaf, false, SslProtocols.Tls12 | SslProtocols.Tls13, false);
+                    ssl.AuthenticateAsServer(_leaf, false, SslProtocols.Tls12, false);
                     var headBytes = ReadHeaders(ssl, 65536);
                     if (headBytes == null || headBytes.Length == 0) return;
                     var head = Encoding.ASCII.GetString(headBytes);
@@ -1979,7 +1970,22 @@ namespace CfipClient
             catch (Exception ex)
             {
                 logStatus = "ERR";
-                try { if (_log != null) _log.Write("[webproxy] 请求失败: " + ex.Message); } catch { }
+                try
+                {
+                    if (_log != null)
+                    {
+                        var msg = new StringBuilder("[webproxy] 请求失败: " + ex.GetType().Name + ": " + ex.Message);
+                        for (var ie = ex.InnerException; ie != null; ie = ie.InnerException)
+                        {
+                            msg.Append(" <- " + ie.GetType().Name + ": " + ie.Message);
+                            var we = ie as System.ComponentModel.Win32Exception;
+                            if (we != null) msg.Append(" (0x" + we.NativeErrorCode.ToString("X8") + ")");
+                        }
+                        msg.Append("  host=" + logHost + " target=" + logTarget);
+                        _log.Write(msg.ToString());
+                    }
+                }
+                catch { }
             }
             finally
             {

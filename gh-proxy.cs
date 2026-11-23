@@ -44,6 +44,8 @@ namespace CfipClient
         private readonly Button _btnHosts = new Button();
         private readonly CheckBox _chkStartup = new CheckBox();
         private readonly Label _lblSpeed = new Label();
+        private readonly Label _lblConn = new Label();
+        private readonly Label _lblTotal = new Label();
         private readonly NotifyIcon _tray = new NotifyIcon();
         private readonly System.Windows.Forms.Timer _tick = new System.Windows.Forms.Timer();
 
@@ -80,18 +82,24 @@ namespace CfipClient
             _logBox.Multiline = true;
             _logBox.ReadOnly = true;
             _logBox.ScrollBars = ScrollBars.Vertical;
-            _logBox.WordWrap = false;
+            _logBox.WordWrap = true;
             _logBox.Dock = DockStyle.Fill;
             _logBox.BackColor = Color.White;
             _logBox.Font = new Font("Consolas", 9F);
 
-            var bottom = new FlowLayoutPanel
+            var bottom = new Panel
             {
                 Dock = DockStyle.Bottom,
                 Height = 52,
-                FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
                 Padding = new Padding(10, 8, 10, 4)
+            };
+
+            var left = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Left,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false
             };
 
             _btnToggle.Text = "启动代理";
@@ -114,14 +122,28 @@ namespace CfipClient
             _chkStartup.Visible = !fromCfip;
             _chkStartup.Click += BtnStartupClick;
 
+            // 右下角三组指标：各自固定左边起点，数值变长向右扩张，不带动标签位移
             _lblSpeed.AutoSize = true;
-            _lblSpeed.Margin = new Padding(18, 11, 0, 0);
-            _lblSpeed.Text = "速度 0 B/s   连接 0   累计 0 B";
+            _lblSpeed.Font = new Font("Consolas", 9F);
+            _lblSpeed.Location = new Point(470, 18);
+            _lblSpeed.Text = "速度 0 B/s";
+            _lblConn.AutoSize = true;
+            _lblConn.Font = new Font("Consolas", 9F);
+            _lblConn.Location = new Point(620, 18);
+            _lblConn.Text = "连接 0";
+            _lblTotal.AutoSize = true;
+            _lblTotal.Font = new Font("Consolas", 9F);
+            _lblTotal.Location = new Point(730, 18);
+            _lblTotal.Text = "累计 0 B";
 
-            bottom.Controls.Add(_btnToggle);
-            bottom.Controls.Add(_btnHosts);
-            bottom.Controls.Add(_chkStartup);
+            left.Controls.Add(_btnToggle);
+            left.Controls.Add(_btnHosts);
+            left.Controls.Add(_chkStartup);
+
+            bottom.Controls.Add(left);
             bottom.Controls.Add(_lblSpeed);
+            bottom.Controls.Add(_lblConn);
+            bottom.Controls.Add(_lblTotal);
 
             Controls.Add(_logBox);
             Controls.Add(bottom);
@@ -259,7 +281,18 @@ namespace CfipClient
                 if (lines.Length > 0)
                 {
                     var sb = new StringBuilder();
-                    foreach (var ln in lines) sb.AppendLine(ln);
+                    foreach (var ln in lines)
+                    {
+                        string rest = ln;
+                        while (rest.Length > 110)
+                        {
+                            int cut = rest.LastIndexOf('/', 110);
+                            if (cut < 40) cut = 110;
+                            sb.AppendLine(rest.Substring(0, cut + 1));
+                            rest = rest.Substring(cut + 1);
+                        }
+                        sb.AppendLine(rest);
+                    }
                     _logBox.AppendText(sb.ToString());
                     if (_logBox.TextLength > 200000)
                         _logBox.Text = _logBox.Text.Substring(_logBox.TextLength - 160000);
@@ -273,8 +306,9 @@ namespace CfipClient
                     double bps = (total - _lastBytes) / secs;
                     _lastBytes = total;
                     _lastAt = DateTime.Now;
-                    _lblSpeed.Text = "速度 " + FormatSize((long)bps) + "/s   连接 " + GitHubWebProxy.Active +
-                                     "   累计 " + FormatSize(total);
+                    _lblSpeed.Text = "速度 " + FormatSize((long)bps) + "/s";
+                    _lblConn.Text = "连接 " + GitHubWebProxy.Active;
+                    _lblTotal.Text = "累计 " + FormatSize(total);
                 }
                 if (GitHubWebProxy.IsRunning != (string.CompareOrdinal(_btnToggle.Text, "停止代理") == 0))
                     RefreshState();

@@ -3,7 +3,7 @@
 Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe），包含两个程序：
 
 1. `cfip-client.exe` —— 每小时优选 Cloudflare IP，生成 `best-cf-ip.txt` 推送到 `ifeng369/best-cf-ip`，并把最优 IP 写进 hosts 的 Cloudflare 块
-2. `gh-proxy.exe` —— GitHub 代理：把 GitHub 全部域名在 hosts 里指向 `127.0.0.1`，由本程序在本地 443 端口做 TLS 终结，转发到 Cloudflare Worker（`gh.ifeng369.top`）
+2. `gh-proxy.exe` —— GitHub 代理：把 github.com / www / api / codeload / gist 这 5 个域名在 hosts 里指向 `127.0.0.1`，由本程序在本地 443 端口做 TLS 终结，转发到 Cloudflare Worker（`gh.ifeng369.top`）
 
 ## 运行
 
@@ -46,7 +46,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe），包含两
 
 工作方式：
 
-1. hosts 写 `127.0.0.1 <域名>`（github.com、www、api、codeload、gist、raw、objects、gist、avatars、camo、media、user-images、private-user-images、github.githubassets.com 共 14 个）
+1. hosts 写 `127.0.0.1 <域名>`（github.com、www.github.com、api.github.com、codeload.github.com、gist.github.com 共 5 个）。raw / objects / gist.githubusercontent / avatars / camo / media / user-images / github.githubassets **不代理**：这些 185.199.x 边缘直连稳定，且 Chrome 走本地代理会报 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`
 2. 本程序在 `127.0.0.1:443` 监听，用本地根证书签发的 github.com 证书完成 TLS 终结
 3. 请求改写成 `https://gh.ifeng369.top/https://<原域名><原路径>` 发给 Worker，响应原样回传（含大文件流式转发）
 
