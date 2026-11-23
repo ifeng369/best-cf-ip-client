@@ -68,6 +68,10 @@ namespace CfipClient
         private readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
         private bool _busy;
         private bool _detecting;
+        private int _measureCount;
+        private DateTime _lastMeasureEnd = DateTime.MinValue;
+        private readonly Dictionary<string, int> _failStreak = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTime> _lastFailAt = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly string[] Cols = { "序号", "域名", "IP", "延迟", "状态" };
         private static readonly int[] Weights = { 8, 34, 22, 16, 12 };
@@ -309,14 +313,18 @@ namespace CfipClient
                         var merged = SnapshotRows();
                         var have = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                         foreach (var r in merged) have.Add(r[0] + "|" + r[1]);
+                        var added = new List<string[]>();
                         foreach (var kv in rows)
                         {
                             if (!have.Add(kv.Value + "|" + kv.Key)) continue;
-                            merged.Add(new[] { kv.Value, kv.Key, "", "", "" });
+                            var nr = new[] { kv.Value, kv.Key, "", "", "" };
+                            merged.Add(nr);
+                            added.Add(nr);
                         }
                         FillRows(merged);
                         SaveCache(SnapshotRows());
-                        MeasureLatency();
+                        if (added.Count > 0) MeasureLatency(added);
+                        else _log.Write("[gh] 候选池无新增 IP，跳过重复检测");
                     }));
                 }
                 catch { }
@@ -325,11 +333,39 @@ namespace CfipClient
 
         private void MeasureLatency()
         {
+            MeasureLatency(null);
+        }
+
+        /// <summary>传 only 时只测这些 {ip,dom} 行（BuildPool 新加入的候选），否则全表。</summary>
+        private void MeasureLatency(List<string[]> only)
+        {
+            var filter = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (only != null) foreach (var o in only) if (o.Length >= 2) filter.Add(o[0] + "|" + o[1]);
+
             var targets = new List<string[]>();
+            var markRows = new List<int>();
             foreach (DataGridViewRow r in _grid.Rows)
-                targets.Add(new[] { r.Index.ToString(), Convert.ToString(r.Cells[1].Value), Convert.ToString(r.Cells[2].Value) });
+            {
+                var ip = Convert.ToString(r.Cells[2].Value);
+                var dom = Convert.ToString(r.Cells[1].Value);
+                if (filter.Count > 0 && !filter.Contains(ip + "|" + dom)) continue;
+                targets.Add(new[] { r.Index.ToString(), dom, ip });
+                markRows.Add(r.Index);
+            }
             if (targets.Count == 0) return;
-            MarkAllDetecting();
+            if (filter.Count == 0) MarkAllDetecting();
+            else
+            {
+                foreach (var i in markRows)
+                {
+                    if (i < 0 || i >= _grid.Rows.Count) continue;
+                    _grid.Rows[i].Cells[3].Style.ForeColor = Color.FromArgb(230, 126, 34);
+                    _grid.Rows[i].Cells[3].Value = "检测中";
+                }
+            }
+            _detecting = filter.Count == 0;
+            _measureCount += 1;
+            _btnUpdate.Enabled = false;
 
             int conc = Math.Max(1, Math.Min(32, _cfg.Int("githubProbeParallel", 8)));
             Task.Factory.StartNew(delegate
@@ -372,7 +408,12 @@ namespace CfipClient
                     }
                 }
                 catch (Exception rex) { _log.Write("[warn] 整组重测异常: " + rex.Message); }
-                if (IsDisposed || res.Count == 0) return;
+                if (IsDisposed) return;
+                if (res.Count == 0)
+                {
+                    try { BeginInvoke(new Action(delegate { _measureCount = Math.Max(0, _measureCount - 1); if (_measureCount == 0) { _detecting = false; _btnUpdate.Enabled = !_busy; } })); } catch { }
+                    return;
+                }
                 try
                 {
                     BeginInvoke(new Action(delegate
@@ -380,6 +421,9 @@ namespace CfipClient
                         ApplyResults(res);
                         SaveCache(SnapshotRows());
                         ApplyBestByLatency(res);
+                        _lastMeasureEnd = DateTime.Now;
+                        _measureCount = Math.Max(0, _measureCount - 1);
+                        if (_measureCount == 0) { _detecting = false; _btnUpdate.Enabled = !_busy; }
                     }));
                 }
                 catch { }
@@ -417,7 +461,6 @@ namespace CfipClient
             try
             {
                 var lines = HostsManager.ReadGhLines();
-                if (lines.Count == 0) return;
 
                 var domains = new List<string>();
                 var byDom = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -431,6 +474,15 @@ namespace CfipClient
                     List<string> list;
                     if (!byDom.TryGetValue(d, out list)) { list = new List<string>(); byDom[d] = list; domains.Add(d); }
                     if (!list.Contains(ip)) list.Add(ip);
+                }
+
+                foreach (var m in measured)
+                {
+                    if (m.Length < 5) continue;
+                    var dm = m[2];
+                    if (string.IsNullOrEmpty(dm) || byDom.ContainsKey(dm)) continue;
+                    byDom[dm] = new List<string>();
+                    domains.Add(dm);
                 }
 
                 int keep = Math.Max(1, _cfg.Int("githubHostsIps", 3));
@@ -453,10 +505,36 @@ namespace CfipClient
                     }
                     cands.Sort(delegate(KeyValuePair<string, int> a, KeyValuePair<string, int> b) { return a.Value.CompareTo(b.Value); });
 
+                    bool measuredThisRound = false;
+                    foreach (var m in measured)
+                        if (m.Length >= 5 && string.Equals(m[2], d, StringComparison.OrdinalIgnoreCase)) { measuredThisRound = true; break; }
+
                     var next = new List<string>();
-                    foreach (var kv in cands)
-                        if (!next.Contains(kv.Key) && next.Count < keep) next.Add(kv.Key);
-                    if (next.Count == 0) _log.Write("[gh] " + d + " 本轮无可用 IP，从 hosts 剔除");
+                    if (!measuredThisRound)
+                    {
+                        next = cur;
+                    }
+                    else
+                    {
+                        foreach (var kv in cands)
+                            if (!next.Contains(kv.Key) && next.Count < keep) next.Add(kv.Key);
+                        if (next.Count == 0)
+                        {
+                            int st;
+                            _failStreak.TryGetValue(d, out st);
+                            DateTime lastFail;
+                            if (!_lastFailAt.TryGetValue(d, out lastFail)) lastFail = DateTime.MinValue;
+                            if ((DateTime.Now - lastFail).TotalMinutes >= 2) { st += 1; _lastFailAt[d] = DateTime.Now; }
+                            _failStreak[d] = st;
+                            if (st < 2)
+                            {
+                                next = cur;
+                                _log.Write("[gh] " + d + " 本轮无可用 IP，暂保留（连续失败 " + st + " 轮）");
+                            }
+                            else _log.Write("[gh] " + d + " 连续 " + st + " 轮无可用 IP，从 hosts 剔除");
+                        }
+                        else _failStreak[d] = 0;
+                    }
                     if (!next.SequenceEqual(cur, StringComparer.OrdinalIgnoreCase)) changed = true;
                     foreach (var ip in next) outLines.Add(ip + " " + d);
                 }
