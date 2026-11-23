@@ -160,6 +160,10 @@ namespace CfipClient
             d["githubProbeParallel"] = "8";
             d["githubWebProxy"] = "false";
             d["githubWebProxyPort"] = "443";
+            d["githubWebProxyMode"] = "pac";
+            d["githubWebProxySystemProxy"] = "true";
+            d["githubProxyPort"] = "8080";
+            d["githubProxyDomains"] = string.Join("|", GitHubWebProxy.Known);
             d["githubWebProxyUpstream"] = "https://gh.ifeng369.top";
             d["githubConnectTimeoutMs"] = "1500";
             d["githubHttpTimeoutMs"] = "3500";
@@ -887,7 +891,7 @@ namespace CfipClient
         public static bool IsProxiedDomain(Config cfg, string domain)
         {
             if (!cfg.Bool("githubWebProxy", false)) return false;
-            return GitHubWebProxy.Covers(domain);
+            return GitHubWebProxy.Covers(cfg, domain);
         }
 
         private static bool Verify(string domain)
@@ -1715,7 +1719,7 @@ namespace CfipClient
     internal static class GitHubWebProxy
     {
         private static readonly object Sync = new object();
-        private static readonly string[] Domains = {
+        private static readonly string[] KnownDomains = {
             "github.com",
             "www.github.com",
             "api.github.com",
@@ -1732,15 +1736,37 @@ namespace CfipClient
             "github.githubassets.com"
         };
 
-        public static bool Covers(string domain)
+        public static string[] Known { get { return (string[])KnownDomains.Clone(); } }
+
+        /// <summary>配置里勾选的域名（githubProxyDomains，| 分隔）。空/缺省时全部启用。</summary>
+        public static List<string> ActiveDomains(Config cfg)
+        {
+            var raw = cfg.List("githubProxyDomains", string.Join("|", KnownDomains));
+            var list = new List<string>();
+            foreach (var d in raw)
+            {
+                var t = (d ?? "").Trim().ToLowerInvariant();
+                if (t.Length == 0) continue;
+                if (!list.Contains(t)) list.Add(t);
+            }
+            return list;
+        }
+
+        public static bool Covers(Config cfg, string domain)
         {
             if (string.IsNullOrEmpty(domain)) return false;
-            foreach (var d in Domains)
-                if (string.Equals(d, domain, StringComparison.OrdinalIgnoreCase)) return true;
+            var d = domain.Trim().ToLowerInvariant();
+            foreach (var x in ActiveDomains(cfg))
+                if (string.Equals(x, d, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
         private static TcpListener _listener;
+        private static TcpListener _proxyListener;
         private static Thread _accept;
+        private static Thread _proxyAccept;
+        private static bool _hostsMode;
+        private static bool _sysProxySet;
+        private static int _pacPort;
         private static X509Certificate2 _leaf;
         private static Config _cfg;
         private static Logger _log;
@@ -1775,6 +1801,17 @@ namespace CfipClient
             return cfg.Str("githubWebProxyUpstream", "https://gh.ifeng369.top").TrimEnd('/');
         }
 
+        public static string Mode(Config cfg)
+        {
+            var m = (cfg.Str("githubWebProxyMode", "pac") ?? "").Trim().ToLowerInvariant();
+            if (m != "hosts" && m != "both") m = "pac";
+            return m;
+        }
+
+        public static int PacPort(Config cfg) { return cfg.Int("githubProxyPort", 8080); }
+
+        public static string PacUrl(Config cfg) { return "http://127.0.0.1:" + PacPort(cfg) + "/proxy.pac"; }
+
         public static bool Start(Config cfg, Logger log)
         {
             lock (Sync)
@@ -1789,7 +1826,12 @@ namespace CfipClient
                     _leaf = CreateLeaf(root);
                     int port = cfg.Int("githubWebProxyPort", 443);
                     _listener = new TcpListener(IPAddress.Loopback, port);
+                    _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                     _listener.Start(100);
+                    _pacPort = PacPort(cfg);
+                    _proxyListener = new TcpListener(IPAddress.Loopback, _pacPort);
+                    _proxyListener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    _proxyListener.Start(100);
                     _running = true;
                 }
                 catch (Exception ex)
@@ -1797,15 +1839,25 @@ namespace CfipClient
                     log.Write("[webproxy] 启动失败: " + ex.Message);
                     _running = false;
                     try { if (_listener != null) _listener.Stop(); } catch { }
+                    try { if (_proxyListener != null) _proxyListener.Stop(); } catch { }
                     _listener = null;
+                    _proxyListener = null;
                     try { HostsManager.ApplyWebProxy(cfg, new List<string>(), log); } catch { }
                     return false;
                 }
 
-                var lines = new List<string>();
-                foreach (var d in Domains) lines.Add("127.0.0.1 " + d);
-                var r = HostsManager.ApplyWebProxy(cfg, lines, log);
-                if (!r.Ok) log.Write("[webproxy] 写 hosts 失败: " + r.Message);
+                _hostsMode = Mode(cfg) != "pac";
+                if (_hostsMode)
+                {
+                    var lines = new List<string>();
+                    foreach (var d in ActiveDomains(cfg)) lines.Add("127.0.0.1 " + d);
+                    var r = HostsManager.ApplyWebProxy(cfg, lines, log);
+                    if (!r.Ok) log.Write("[webproxy] 写 hosts 失败: " + r.Message);
+                }
+                else
+                {
+                    try { HostsManager.ApplyWebProxy(cfg, new List<string>(), log); } catch { }
+                }
 
                 // 直连块里同一域名必须剔除，否则 DNS 会返回两条并可能先试到已失效的直连 IP
                 try
@@ -1832,7 +1884,17 @@ namespace CfipClient
                 _accept.IsBackground = true;
                 _accept.Name = "github-webproxy";
                 _accept.Start();
-                log.Write("[webproxy] 已启动 127.0.0.1:" + cfg.Int("githubWebProxyPort", 443) + " -> " + Upstream(cfg));
+
+                _proxyAccept = new Thread(ProxyLoop);
+                _proxyAccept.IsBackground = true;
+                _proxyAccept.Name = "github-proxy-connect";
+                _proxyAccept.Start();
+
+                if (!_hostsMode && cfg.Bool("githubWebProxySystemProxy", true))
+                    _sysProxySet = SystemProxy.Enable(_pacPort, log);
+
+                log.Write("[webproxy] 已启动 127.0.0.1:" + cfg.Int("githubWebProxyPort", 443) +
+                          "（模式 " + Mode(cfg) + "，PAC " + PacUrl(cfg) + "）-> " + Upstream(cfg));
                 return true;
             }
         }
@@ -1844,8 +1906,15 @@ namespace CfipClient
                 if (!_running) return;
                 _running = false;
                 try { if (_listener != null) _listener.Stop(); } catch { }
+                try { if (_proxyListener != null) _proxyListener.Stop(); } catch { }
                 _listener = null;
+                _proxyListener = null;
+                try { if (_accept != null) _accept.Join(1500); } catch { }
+                try { if (_proxyAccept != null) _proxyAccept.Join(1500); } catch { }
+                _accept = null;
+                _proxyAccept = null;
                 try { HostsManager.ApplyWebProxy(cfg, new List<string>(), log); } catch { }
+                if (_sysProxySet) { try { SystemProxy.Disable(log); } catch { } _sysProxySet = false; }
                 log.Write("[webproxy] 已停止，hosts 代理记录已移除");
             }
         }
@@ -1865,6 +1934,297 @@ namespace CfipClient
                     Thread.Sleep(200);
                 }
             }
+        }
+
+        private static void ProxyLoop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    var c = _proxyListener.AcceptTcpClient();
+                    Task.Factory.StartNew(delegate { HandleProxy(c); });
+                }
+                catch
+                {
+                    if (!_running) break;
+                    Thread.Sleep(200);
+                }
+            }
+        }
+
+        private static void HandleProxy(object state)
+        {
+            var client = (TcpClient)state;
+            Interlocked.Increment(ref _active);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string logMethod = "-", logHost = "-", logTarget = "-", logStatus = "-";
+            long logBytes = 0;
+            try
+            {
+                client.ReceiveTimeout = 120000;
+                client.SendTimeout = 120000;
+                using (client)
+                {
+                    var stream = client.GetStream();
+                    var headBytes = ReadHeaders(stream, 65536);
+                    if (headBytes == null || headBytes.Length == 0) return;
+                    var text = Encoding.ASCII.GetString(headBytes);
+                    int nl = text.IndexOf("\r\n");
+                    var firstLine = nl > 0 ? text.Substring(0, nl) : text;
+                    var parts = firstLine.Split(' ');
+                    if (parts.Length < 2) return;
+                    logMethod = parts[0];
+                    logTarget = parts[1];
+
+                    if (logMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                        logTarget.IndexOf("/proxy.pac", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        logHost = "pac";
+                        var body = Encoding.UTF8.GetBytes(PacText());
+                        var head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: " +
+                                   body.Length + "\r\nConnection: close\r\n\r\n";
+                        var hb = Encoding.ASCII.GetBytes(head);
+                        stream.Write(hb, 0, hb.Length);
+                        stream.Write(body, 0, body.Length);
+                        stream.Flush();
+                        logStatus = "200";
+                        logBytes = body.Length;
+                        return;
+                    }
+
+                    if (!logMethod.Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var bad = Encoding.ASCII.GetBytes("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        stream.Write(bad, 0, bad.Length);
+                        stream.Flush();
+                        logStatus = "400";
+                        return;
+                    }
+
+                    var host = logTarget;
+                    int port = 443;
+                    int colon = host.LastIndexOf(':');
+                    if (colon > 0)
+                    {
+                        int pp;
+                        if (int.TryParse(host.Substring(colon + 1), out pp)) port = pp;
+                        host = host.Substring(0, colon);
+                    }
+                    logHost = host;
+
+                    var ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection established\r\n\r\n");
+                    if (!Covers(_cfg, host))
+                    {
+                        stream.Write(ok, 0, ok.Length);
+                        stream.Flush();
+                        using (var up = new TcpClient())
+                        {
+                            up.Connect(host, port);
+                            logStatus = "TUN";
+                            Tunnel(stream, up.GetStream());
+                        }
+                        return;
+                    }
+
+                    stream.Write(ok, 0, ok.Length);
+                    stream.Flush();
+                    using (var ssl = new SslStream(stream, false))
+                    {
+                        ssl.AuthenticateAsServer(_leaf, false, SslProtocols.Tls12, false);
+                        Forward(ssl, ref logStatus, ref logBytes, ref logMethod, ref logHost, ref logTarget);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logStatus = "ERR";
+                FailLog(ex, logHost, logTarget);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _active);
+                sw.Stop();
+                Report(logMethod, logHost, logTarget, logStatus, logBytes, sw);
+            }
+        }
+
+        private static void FailLog(Exception ex, string logHost, string logTarget)
+        {
+            try
+            {
+                if (_log == null) return;
+                var msg = new StringBuilder("[webproxy] 请求失败: " + ex.GetType().Name + ": " + ex.Message);
+                for (var ie = ex.InnerException; ie != null; ie = ie.InnerException)
+                {
+                    msg.Append(" <- " + ie.GetType().Name + ": " + ie.Message);
+                    var we = ie as System.ComponentModel.Win32Exception;
+                    if (we != null) msg.Append(" (0x" + we.NativeErrorCode.ToString("X8") + ")");
+                }
+                msg.Append("  host=" + logHost + " target=" + logTarget);
+                _log.Write(msg.ToString());
+            }
+            catch { }
+        }
+
+        private static void Report(string logMethod, string logHost, string logTarget, string logStatus, long logBytes, System.Diagnostics.Stopwatch sw)
+        {
+            double kb = logBytes / 1024.0;
+            double secs = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+            Enqueue(logMethod + " " + logHost + logTarget + "  " + logStatus + "  " +
+                    kb.ToString("0.#") + " KB  " + sw.ElapsedMilliseconds + " ms  " +
+                    (kb / secs).ToString("0.#") + " KB/s");
+        }
+
+        private static void Forward(SslStream ssl, ref string logStatus, ref long logBytes, ref string logMethod, ref string logHost, ref string logTarget)
+        {
+            var headBytes = ReadHeaders(ssl, 65536);
+            if (headBytes == null || headBytes.Length == 0) return;
+            var head = Encoding.ASCII.GetString(headBytes);
+            var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            if (lines.Length == 0) return;
+            var parts = lines[0].Split(' ');
+            if (parts.Length < 3) return;
+            var method = parts[0];
+            var target = parts[1];
+
+            var host = "github.com";
+            var forward = new StringBuilder();
+            int contentLen = 0;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                var ln = lines[i];
+                if (ln.Length == 0) continue;
+                int c = ln.IndexOf(':');
+                if (c <= 0) continue;
+                var name = ln.Substring(0, c).Trim();
+                var val = ln.Substring(c + 1).Trim();
+                if (name.Equals("Host", StringComparison.OrdinalIgnoreCase)) { host = val; continue; }
+                if (name.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                if (name.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    int n;
+                    if (int.TryParse(val, out n)) contentLen = n;
+                }
+                forward.Append(name).Append(": ").Append(val).Append("\r\n");
+            }
+
+            logMethod = method;
+            logHost = host;
+            logTarget = target;
+
+            byte[] body = null;
+            if (contentLen > 0)
+            {
+                body = new byte[contentLen];
+                int read = 0;
+                while (read < contentLen)
+                {
+                    int n = ssl.Read(body, read, contentLen - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+            }
+
+            var upstream = Upstream(_cfg);
+            var upHost = new Uri(upstream).Host;
+            var upPath = "/https://" + host + (target.StartsWith("/") ? target : "/" + target);
+
+            var sb = new StringBuilder();
+            sb.Append(method).Append(' ').Append(upPath).Append(" HTTP/1.1\r\n");
+            sb.Append("Host: ").Append(upHost).Append("\r\n");
+            sb.Append(forward.ToString());
+            sb.Append("Connection: close\r\n\r\n");
+
+            using (var tcp = new TcpClient())
+            {
+                tcp.Connect(upHost, 443);
+                tcp.ReceiveTimeout = 120000;
+                tcp.SendTimeout = 120000;
+                using (var ns = new SslStream(tcp.GetStream(), false))
+                {
+                    ns.AuthenticateAsClient(upHost);
+                    var outHead = Encoding.ASCII.GetBytes(sb.ToString());
+                    ns.Write(outHead, 0, outHead.Length);
+                    if (body != null && body.Length > 0) ns.Write(body, 0, body.Length);
+                    ns.Flush();
+
+                    var resHeadBytes = ReadHeaders(ns, 65536);
+                    if (resHeadBytes == null) return;
+                    var resHeadText = Encoding.ASCII.GetString(resHeadBytes);
+                    var stm = Regex.Match(resHeadText, "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
+                    if (stm.Success) logStatus = stm.Groups["c"].Value;
+                    var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText));
+                    ssl.Write(resOut, 0, resOut.Length);
+                    ssl.Flush();
+
+                    var buf = new byte[65536];
+                    int n2;
+                    while ((n2 = ns.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        ssl.Write(buf, 0, n2);
+                        ssl.Flush();
+                        logBytes += n2;
+                        Interlocked.Add(ref TotalBytes, n2);
+                    }
+                }
+            }
+        }
+
+        private static void Tunnel(Stream a, Stream b)
+        {
+            var t = new Thread(delegate ()
+            {
+                try
+                {
+                    var buf = new byte[65536];
+                    int n;
+                    while ((n = a.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        b.Write(buf, 0, n);
+                        b.Flush();
+                    }
+                }
+                catch { }
+                finally { try { b.Close(); } catch { } }
+            });
+            t.IsBackground = true;
+            t.Start();
+            try
+            {
+                var buf2 = new byte[65536];
+                int n2;
+                while ((n2 = b.Read(buf2, 0, buf2.Length)) > 0)
+                {
+                    a.Write(buf2, 0, n2);
+                    a.Flush();
+                    Interlocked.Add(ref TotalBytes, n2);
+                }
+            }
+            catch { }
+            finally { try { a.Close(); } catch { } }
+        }
+
+        private static string PacText()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("function FindProxyForURL(url, host) {");
+            sb.AppendLine("  var h = host.toLowerCase();");
+            var active = ActiveDomains(_cfg);
+            sb.Append("  var names = [");
+            for (int i = 0; i < active.Count; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append('"').Append(active[i]).Append('"');
+            }
+            sb.AppendLine("];");
+            sb.AppendLine("  for (var i = 0; i < names.length; i++) {");
+            sb.AppendLine("    if (h == names[i]) return \"PROXY 127.0.0.1:" + _pacPort + "; DIRECT\";");
+            sb.AppendLine("  }");
+            sb.AppendLine("  return \"DIRECT\";");
+            sb.AppendLine("}");
+            return sb.ToString();
         }
 
         private static void Handle(object state)
@@ -2116,7 +2476,7 @@ namespace CfipClient
             {
                 var req = new CertificateRequest("CN=github.com", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
                 var san = new SubjectAlternativeNameBuilder();
-                foreach (var d in Domains) san.AddDnsName(d);
+                foreach (var d in KnownDomains) san.AddDnsName(d);
                 san.AddDnsName("*.githubusercontent.com");
                 san.AddDnsName("*.githubassets.com");
                 req.CertificateExtensions.Add(san.Build());
@@ -2135,6 +2495,85 @@ namespace CfipClient
                 // 必须经 PFX 再导入一次，否则 SChannel 认不到临时私钥（握手报「安全通道没有可用的凭据」）
                 return new X509Certificate2(withKey.Export(X509ContentType.Pfx, "ghproxy"), "ghproxy",
                                             X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.Exportable);
+            }
+        }
+    }
+
+    /// <summary>Windows 系统代理（PAC）：写 HKCU Internet Settings 的 AutoConfigURL。</summary>
+    internal static class SystemProxy
+    {
+        private const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        private const int INTERNET_OPTION_SETTINGS_CHANGED = 39;
+        private const int INTERNET_OPTION_REFRESH = 37;
+
+        [System.Runtime.InteropServices.DllImport("wininet.dll", SetLastError = true)]
+        private static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
+
+        private static void Notify()
+        {
+            try
+            {
+                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+            }
+            catch { }
+        }
+
+        public static string Current()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath, false))
+                {
+                    if (k == null) return "";
+                    var v = k.GetValue("AutoConfigURL") as string;
+                    return v ?? "";
+                }
+            }
+            catch { return ""; }
+        }
+
+        public static bool IsPacUrl(string url)
+        {
+            return url.Length > 0 && string.Equals(Current(), url, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool Enable(int pacPort, Logger log)
+        {
+            try
+            {
+                var url = "http://127.0.0.1:" + pacPort + "/proxy.pac";
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath, true))
+                {
+                    if (k == null) return false;
+                    k.SetValue("AutoConfigURL", url, Microsoft.Win32.RegistryValueKind.String);
+                    k.SetValue("ProxyEnable", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                }
+                Notify();
+                log.Write("[webproxy] 系统代理已指向 PAC " + url);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                log.Write("[webproxy] 设置系统代理失败: " + ex.Message);
+                return false;
+            }
+        }
+
+        public static void Disable(Logger log)
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath, true))
+                {
+                    if (k != null) k.DeleteValue("AutoConfigURL", false);
+                }
+                Notify();
+                log.Write("[webproxy] 系统代理已取消（AutoConfigURL 已删除）");
+            }
+            catch (Exception ex)
+            {
+                log.Write("[webproxy] 取消系统代理失败: " + ex.Message);
             }
         }
     }
