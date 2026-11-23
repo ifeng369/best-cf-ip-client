@@ -1720,7 +1720,16 @@ namespace CfipClient
             "www.github.com",
             "api.github.com",
             "codeload.github.com",
-            "gist.github.com"
+            "gist.github.com",
+            "raw.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "gist.githubusercontent.com",
+            "avatars.githubusercontent.com",
+            "camo.githubusercontent.com",
+            "media.githubusercontent.com",
+            "user-images.githubusercontent.com",
+            "private-user-images.githubusercontent.com",
+            "github.githubassets.com"
         };
 
         public static bool Covers(string domain)

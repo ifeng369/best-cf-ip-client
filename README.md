@@ -46,7 +46,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe），包含两
 
 工作方式：
 
-1. hosts 写 `127.0.0.1 <域名>`（github.com、www.github.com、api.github.com、codeload.github.com、gist.github.com 共 5 个）。raw / objects / gist.githubusercontent / avatars / camo / media / user-images / github.githubassets **不代理**：这些 185.199.x 边缘直连稳定，且 Chrome 走本地代理会报 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`
+1. hosts 写 `127.0.0.1 <域名>`（共 14 个：github.com、www、api、codeload、gist、raw、objects、gist.githubusercontent、avatars、camo、media、user-images、private-user-images、github.githubassets.com）。**注意**：服务端必须只用 TLS 1.2（`SslProtocols.Tls12`），用 `Tls12|Tls13` 会让 Chrome 报 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`
 2. 本程序在 `127.0.0.1:443` 监听，用本地根证书签发的 github.com 证书完成 TLS 终结
 3. 请求改写成 `https://gh.ifeng369.top/https://<原域名><原路径>` 发给 Worker，响应原样回传（含大文件流式转发）
 
