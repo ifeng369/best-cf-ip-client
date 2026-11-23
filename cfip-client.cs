@@ -2060,6 +2060,11 @@ namespace CfipClient
         private readonly Button _btnRun = new Button();
         private readonly Button _btnProbe = new Button();
         private readonly CheckBox _chkProxy = new CheckBox();
+        private readonly Label _lblPxSpeed = new Label();
+        private readonly Label _lblPxConn = new Label();
+        private readonly Label _lblPxTotal = new Label();
+        private long _statLastTotal;
+        private DateTime _statLastAt = DateTime.Now;
         private readonly Button _btnConfig = new Button();
         private readonly Button _btnLogs = new Button();
         private readonly Button _btnHosts = new Button();
@@ -2104,40 +2109,43 @@ namespace CfipClient
 
             var bottom = new Panel { Dock = DockStyle.Bottom, Height = 230, Padding = new Padding(12, 6, 12, 10) };
 
+            var barWrap = new Panel { Dock = DockStyle.Top, Height = 44 };
             var bars = new FlowLayoutPanel
             {
-                Dock = DockStyle.Top,
-                Height = 42,
+                Dock = DockStyle.Left,
                 WrapContents = false,
-                AutoSize = false,
+                AutoSize = true,
                 Padding = new Padding(0)
+            };
+            var barRight = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight,
+                Padding = new Padding(0, 8, 0, 0)
             };
 
             _btnRun.Text = "检测并发布";
-            _btnRun.Size = new Size(104, 32);
-            _btnRun.Margin = new Padding(0, 0, 8, 0);
+            Ui.Fit(_btnRun, 104);
             _btnProbe.Text = "检测";
-            _btnProbe.Size = new Size(72, 32);
-            _btnProbe.Margin = new Padding(0, 0, 8, 0);
+            Ui.Fit(_btnProbe, 76);
             _btnConfig.Text = "配置";
-            _btnConfig.Size = new Size(72, 32);
-            _btnConfig.Margin = new Padding(0, 0, 8, 0);
+            Ui.Fit(_btnConfig, 76);
             _btnLogs.Text = "打开日志";
-            _btnLogs.Size = new Size(90, 32);
-            _btnLogs.Margin = new Padding(0, 0, 8, 0);
+            Ui.Fit(_btnLogs, 92);
             _btnHosts.Text = "打开 hosts";
-            _btnHosts.Size = new Size(96, 32);
-            _btnHosts.Margin = new Padding(0, 0, 8, 0);
+            Ui.Fit(_btnHosts, 100);
 
             _chkStartup.Text = "开机启动";
             _chkStartup.AutoSize = true;
-            _chkStartup.Margin = new Padding(4, 9, 8, 0);
+            _chkStartup.Margin = new Padding(6, 10, 12, 0);
             _chkStartup.Checked = StartupManager.IsEnabled();
             _chkStartup.Click += BtnStartupClick;
 
             _chkProxy.Text = "GitHub代理";
             _chkProxy.AutoSize = true;
-            _chkProxy.Margin = new Padding(0, 9, 0, 0);
+            _chkProxy.Margin = new Padding(0, 10, 0, 0);
             _chkProxy.Checked = _cfg.Bool("githubWebProxy", false);
             _chkProxy.Click += BtnProxyClick;
 
@@ -2164,7 +2172,28 @@ namespace CfipClient
             _txtLog.BorderStyle = BorderStyle.FixedSingle;
 
             bottom.Controls.Add(_txtLog);
-            bottom.Controls.Add(bars);
+            var pxFont = new Font("Consolas", 9f);
+            _lblPxSpeed.AutoSize = true;
+            _lblPxSpeed.Font = pxFont;
+            _lblPxSpeed.Margin = new Padding(16, 6, 0, 0);
+            _lblPxSpeed.Text = "速度 0 B/s";
+            _lblPxConn.AutoSize = true;
+            _lblPxConn.Font = pxFont;
+            _lblPxConn.Margin = new Padding(16, 6, 0, 0);
+            _lblPxConn.Text = "连接 0";
+            _lblPxTotal.AutoSize = true;
+            _lblPxTotal.Font = pxFont;
+            _lblPxTotal.Margin = new Padding(16, 6, 0, 0);
+            _lblPxTotal.Text = "总计 0 B";
+            _lblPxSpeed.Visible = false;
+            _lblPxConn.Visible = false;
+            _lblPxTotal.Visible = false;
+            barRight.Controls.Add(_lblPxSpeed);
+            barRight.Controls.Add(_lblPxConn);
+            barRight.Controls.Add(_lblPxTotal);
+            barWrap.Controls.Add(barRight);
+            barWrap.Controls.Add(bars);
+            bottom.Controls.Add(barWrap);
 
             _grid.Dock = DockStyle.Fill;
             _grid.ReadOnly = true;
@@ -2329,6 +2358,52 @@ namespace CfipClient
             }
         }
 
+
+        private void PumpProxyLog()
+        {
+            try
+            {
+                var q = GitHubWebProxy.DrainLog(60);
+                if (q == null || q.Length == 0) return;
+                foreach (var line in q) AppendLog("  [proxy] " + line);
+            }
+            catch { }
+        }
+
+        private static string SizeText(long bytes)
+        {
+            if (bytes < 1024) return bytes.ToString() + " B";
+            if (bytes < 1024 * 1024) return (bytes / 1024.0).ToString("0.0") + " KB";
+            if (bytes < 1024L * 1024 * 1024) return (bytes / 1024.0 / 1024.0).ToString("0.0") + " MB";
+            return (bytes / 1024.0 / 1024.0 / 1024.0).ToString("0.00") + " GB";
+        }
+
+        private void UpdateProxyStat()
+        {
+            bool show = _chkProxy.Checked;
+            if (_lblPxSpeed.Visible != show)
+            {
+                _lblPxSpeed.Visible = show;
+                _lblPxConn.Visible = show;
+                _lblPxTotal.Visible = show;
+                _statLastAt = DateTime.Now;
+                _statLastTotal = GitHubWebProxy.TotalBytes;
+            }
+            if (!show) return;
+            var total = GitHubWebProxy.TotalBytes;
+            var now = DateTime.Now;
+            double secs = (now - _statLastAt).TotalSeconds;
+            if (secs >= 1.0)
+            {
+                long delta = total - _statLastTotal;
+                if (delta < 0) delta = 0;
+                _lblPxSpeed.Text = "速度 " + SizeText((long)(delta / secs)) + "/s";
+                _statLastTotal = total;
+                _statLastAt = now;
+            }
+            _lblPxConn.Text = "连接 " + GitHubWebProxy.Active;
+            _lblPxTotal.Text = "总计 " + SizeText(total);
+        }
         private void ScheduleNext() { ScheduleNext(DateTime.Now); }
 
         private void ScheduleNext(DateTime from)
@@ -2347,6 +2422,8 @@ namespace CfipClient
         private void TimerTick(object sender, EventArgs e)
         {
             UpdateNextLabel();
+            PumpProxyLog();
+            UpdateProxyStat();
             if (!_busy && DateTime.Now >= _nextRun) RunCycle(true);
         }
 
@@ -2420,6 +2497,7 @@ namespace CfipClient
                     BeginInvoke(new Action(delegate
                     {
                         _chkProxy.Checked = ok;
+                        UpdateProxyStat();
                         if (!ok)
                         {
                             _log.Write("[webproxy] 启动失败" + (err == null ? "" : ": " + err));
@@ -2438,6 +2516,7 @@ namespace CfipClient
         {
             try { GitHubWebProxy.Stop(_cfg, _log); }
             catch (Exception ex) { _log.Write("[webproxy] 停止失败: " + ex.Message); }
+            UpdateProxyStat();
         }
 
         private void RunCycle(bool publish)
@@ -2674,6 +2753,27 @@ internal static class AppIcon
 namespace CfipClient
 {
     // 界面化配置：常用项直接在窗口里改，代理设置单独弹窗
+    // 按当前字体自适应宽度的按钮：不同 DPI / 缩放下文字不会被截断
+    internal static class Ui
+    {
+        public static void Fit(Button b, int minWidth)
+        {
+            b.AutoSize = true;
+            b.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            b.Padding = new Padding(16, 6, 16, 6);
+            b.MinimumSize = new Size(minWidth, 34);
+            b.Margin = new Padding(0, 0, 10, 0);
+        }
+
+        public static Button Button(string text, int minWidth)
+        {
+            var b = new Button();
+            b.Text = text;
+            Fit(b, minWidth);
+            return b;
+        }
+    }
+
     internal class SettingsForm : Form
     {
         private readonly Config _cfg;
@@ -2681,6 +2781,7 @@ namespace CfipClient
         private readonly List<KeyValuePair<string, Control>> _edits = new List<KeyValuePair<string, Control>>();
         private TextBox _txtSource;
         private TextBox _txtToken;
+        private TextBox _txtRepo;
         public bool ProxyChanged { get; private set; }
 
         public SettingsForm(Config cfg, Logger log)
@@ -2689,7 +2790,7 @@ namespace CfipClient
             _log = log;
 
             Text = "配置";
-            ClientSize = new Size(566, 640);
+            ClientSize = new Size(760, 780);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -2699,32 +2800,37 @@ namespace CfipClient
             AutoScaleDimensions = new SizeF(96F, 96F);
             try { Icon = AppIcon.Load(); } catch { }
 
-            var panel = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+            var panel = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(24, 20, 24, 16) };
 
-            int y = 12;
-            AddRow(panel, ref y, "发布仓库 owner", _cfg.Str("repoOwner", ""), "repoOwner", false, false);
-            AddRow(panel, ref y, "发布仓库 name", _cfg.Str("repoName", ""), "repoName", false, false);
-            AddRow(panel, ref y, "分支", _cfg.Str("repoBranch", "main"), "repoBranch", false, false);
-            AddRow(panel, ref y, "文件路径", _cfg.Str("repoPath", "best-cf-ip.txt"), "repoPath", false, false);
-            _txtToken = AddRow(panel, ref y, "PAT（留空不修改）", "", null, false, true);
+            var table = new TableLayoutPanel();
+            table.Dock = DockStyle.Top;
+            table.AutoSize = true;
+            table.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            table.ColumnCount = 2;
+            table.Padding = new Padding(0);
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
 
-            _txtSource = AddRow(panel, ref y, "数据源（每行一个）",
-                string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, true, false);
+            _txtRepo = AddRow(table, "发布仓库", RepoText(), null, 1, false);
+            AddSpan(table, "格式：owner/name 分支 文件路径（空格分隔，后两项可省略）");
+            _txtToken = AddRow(table, "PAT（留空不修改）", "", null, 1, true);
+            _txtSource = AddRow(table, "数据源（每行一个）", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 7, false);
+            AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
+            AddRow(table, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", 1, false);
+            AddRow(table, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", 1, false);
+            AddRow(table, "定时（分钟）", _cfg.Str("intervalMinutes", "60"), "intervalMinutes", 1, false);
+            AddCheck(table, "写 hosts", "hostsEnabled");
+            AddCheck(table, "校验 hosts", "hostsVerify");
 
-            AddRow(panel, ref y, "探测域名", _cfg.Str("probeHost", ""), "probeHost", false, false);
-            AddRow(panel, ref y, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", false, false);
-            AddRow(panel, ref y, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", false, false);
-            AddRow(panel, ref y, "定时（分钟）", _cfg.Str("intervalMinutes", "60"), "intervalMinutes", false, false);
+            panel.Controls.Add(table);
 
-            AddCheck(panel, ref y, "写 hosts", "hostsEnabled");
-            AddCheck(panel, ref y, "校验 hosts", "hostsVerify");
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 74, Padding = new Padding(24, 16, 24, 16) };
 
-            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(14, 8, 14, 8) };
-
-            var btnProxy = new Button();
-            btnProxy.Text = "代理设置…";
-            btnProxy.Size = new Size(104, 30);
-            btnProxy.Location = new Point(14, 9);
+            var left = new FlowLayoutPanel();
+            left.Dock = DockStyle.Left;
+            left.AutoSize = true;
+            left.WrapContents = false;
+            var btnProxy = Ui.Button("代理设置…", 110);
             btnProxy.Click += delegate
             {
                 using (var dlg = new ProxySettingsForm(_cfg, _log))
@@ -2734,21 +2840,21 @@ namespace CfipClient
                     try { _log.Write("[设置] 代理模式 " + dlg.Mode + "，勾选域名 " + dlg.SelectedCount + " 个"); } catch { }
                 }
             };
-            bottom.Controls.Add(btnProxy);
+            left.Controls.Add(btnProxy);
+            bottom.Controls.Add(left);
 
-            var ok = new Button();
-            ok.Text = "保存";
-            ok.Size = new Size(88, 30);
-            ok.Location = new Point(370, 9);
+            var right = new FlowLayoutPanel();
+            right.Dock = DockStyle.Right;
+            right.AutoSize = true;
+            right.WrapContents = false;
+            right.FlowDirection = FlowDirection.RightToLeft;
+            var ok = Ui.Button("保存", 92);
             ok.Click += delegate { SaveAll(); };
-            bottom.Controls.Add(ok);
-
-            var cancel = new Button();
-            cancel.Text = "取消";
-            cancel.Size = new Size(88, 30);
-            cancel.Location = new Point(464, 9);
+            var cancel = Ui.Button("取消", 92);
             cancel.DialogResult = DialogResult.Cancel;
-            bottom.Controls.Add(cancel);
+            right.Controls.Add(ok);
+            right.Controls.Add(cancel);
+            bottom.Controls.Add(right);
 
             Controls.Add(panel);
             Controls.Add(bottom);
@@ -2756,48 +2862,104 @@ namespace CfipClient
             CancelButton = cancel;
         }
 
-        private TextBox AddRow(Panel panel, ref int y, string label, string value, string key, bool multi, bool password)
+        private string RepoText()
         {
+            var owner = _cfg.Str("repoOwner", "");
+            var name = _cfg.Str("repoName", "");
+            var repo = owner;
+            if (name.Length > 0) repo = owner.Length > 0 ? owner + "/" + name : name;
+            return repo + " " + _cfg.Str("repoBranch", "main") + " " + _cfg.Str("repoPath", "best-cf-ip.txt");
+        }
+
+        private TextBox AddRow(TableLayoutPanel table, string label, string value, string key, int lines, bool password)
+        {
+            int row = table.RowCount;
+            table.RowCount = row + 1;
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
             var lbl = new Label();
             lbl.Text = label;
-            lbl.AutoSize = false;
-            lbl.Location = new Point(14, y + 4);
-            lbl.Size = new Size(150, 20);
-            panel.Controls.Add(lbl);
+            lbl.AutoSize = true;
+            lbl.Anchor = AnchorStyles.Left;
+            lbl.Margin = new Padding(0, 12, 24, 12);
+            table.Controls.Add(lbl, 0, row);
 
             var tb = new TextBox();
             tb.Text = value;
-            tb.Location = new Point(170, y);
-            tb.Size = new Size(364, multi ? 66 : 22);
-            if (multi)
+            tb.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            tb.Margin = new Padding(0, 10, 0, 12);
+            if (lines > 1)
             {
                 tb.Multiline = true;
                 tb.ScrollBars = ScrollBars.Vertical;
                 tb.AcceptsReturn = true;
+                tb.Height = (int)Math.Round(tb.Font.Height * 1.45 * lines) + 10;
             }
             if (password) tb.UseSystemPasswordChar = true;
-            panel.Controls.Add(tb);
+            table.Controls.Add(tb, 1, row);
             if (key != null) _edits.Add(new KeyValuePair<string, Control>(key, tb));
-            y += multi ? 74 : 30;
             return tb;
         }
 
-        private void AddCheck(Panel panel, ref int y, string label, string key)
+        private void AddSpan(TableLayoutPanel table, string text)
         {
+            if (text == null) return;
+            int row = table.RowCount;
+            table.RowCount = row + 1;
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            var lbl = new Label();
+            lbl.Text = text;
+            lbl.AutoSize = true;
+            lbl.ForeColor = SystemColors.GrayText;
+            lbl.Margin = new Padding(0, 0, 0, 16);
+            table.Controls.Add(lbl, 0, row);
+            table.SetColumnSpan(lbl, 2);
+        }
+
+        private CheckBox AddCheck(TableLayoutPanel table, string label, string key)
+        {
+            int row = table.RowCount;
+            table.RowCount = row + 1;
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
             var chk = new CheckBox();
             chk.Text = label;
             chk.AutoSize = true;
-            chk.Location = new Point(170, y + 2);
             chk.Checked = _cfg.Bool(key, false);
-            panel.Controls.Add(chk);
+            chk.Margin = new Padding(0, 8, 0, 14);
+            table.Controls.Add(chk, 1, row);
             _edits.Add(new KeyValuePair<string, Control>(key, chk));
-            y += 28;
+            return chk;
         }
 
         private void SaveAll()
         {
             try
             {
+                var lines = new List<string>();
+                foreach (var ln in _txtRepo.Text.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var s = ln.Trim();
+                    if (s.Length > 0) lines.Add(s);
+                }
+                if (lines.Count > 0)
+                {
+                    var repo = lines[0];
+                    int slash = repo.IndexOf('/');
+                    if (slash > 0)
+                    {
+                        _cfg.Set("repoOwner", repo.Substring(0, slash).Trim());
+                        _cfg.Set("repoName", repo.Substring(slash + 1).Trim());
+                    }
+                    else
+                    {
+                        _cfg.Set("repoName", repo);
+                    }
+                    if (lines.Count > 1) _cfg.Set("repoBranch", lines[1]);
+                    if (lines.Count > 2) _cfg.Set("repoPath", lines[2]);
+                }
+
                 foreach (var kv in _edits)
                 {
                     var tb = kv.Value as TextBox;
@@ -2856,7 +3018,7 @@ namespace CfipClient
         {
             _cfg = cfg;
             Text = "代理设置";
-            ClientSize = new Size(452, 496);
+            ClientSize = new Size(660, 700);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -2869,7 +3031,7 @@ namespace CfipClient
             var lbl = new Label();
             lbl.Text = "勾选的域名走代理（经 gh.ifeng369.top），不勾选的走直连：";
             lbl.AutoSize = true;
-            lbl.Location = new Point(14, 12);
+            lbl.Location = new Point(24, 20);
             Controls.Add(lbl);
 
             var active = GitHubWebProxy.ActiveDomains(cfg);
@@ -2878,64 +3040,75 @@ namespace CfipClient
                 bool on = active.Contains(d.ToLowerInvariant());
                 _list.Items.Add(d, on);
             }
-            _list.Location = new Point(14, 38);
-            _list.Size = new Size(424, 250);
+            _list.Location = new Point(24, 56);
+            _list.Size = new Size(612, 360);
+            _list.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _list.CheckOnClick = true;
             _list.Font = new Font("Consolas", 9F);
+            _list.IntegralHeight = false;
             Controls.Add(_list);
 
-            var btnAll = new Button();
-            btnAll.Text = "全选";
-            btnAll.Size = new Size(72, 28);
-            btnAll.Location = new Point(14, 296);
+            var all = new FlowLayoutPanel();
+            all.Location = new Point(24, 434);
+            all.AutoSize = true;
+            all.WrapContents = false;
+            var btnAll = Ui.Button("全选", 92);
             btnAll.Click += delegate
             {
                 for (int i = 0; i < _list.Items.Count; i++) _list.SetItemChecked(i, true);
             };
-            Controls.Add(btnAll);
-
-            var btnNone = new Button();
-            btnNone.Text = "全不选";
-            btnNone.Size = new Size(72, 28);
-            btnNone.Location = new Point(94, 296);
+            var btnNone = Ui.Button("全不选", 92);
             btnNone.Click += delegate
             {
                 for (int i = 0; i < _list.Items.Count; i++) _list.SetItemChecked(i, false);
             };
-            Controls.Add(btnNone);
+            all.Controls.Add(btnAll);
+            all.Controls.Add(btnNone);
+            Controls.Add(all);
+
+            var modeRow = new FlowLayoutPanel();
+            modeRow.Location = new Point(24, 486);
+            modeRow.Size = new Size(ClientSize.Width - 48, 40);
+            modeRow.WrapContents = false;
+            modeRow.FlowDirection = FlowDirection.LeftToRight;
 
             var lblMode = new Label();
             lblMode.Text = "模式";
             lblMode.AutoSize = true;
-            lblMode.Location = new Point(14, 340);
-            Controls.Add(lblMode);
+            lblMode.Margin = new Padding(0, 10, 14, 0);
+            modeRow.Controls.Add(lblMode);
 
             _mode.DropDownStyle = ComboBoxStyle.DropDownList;
             _mode.Items.Add("pac（不改 hosts，走系统代理/PAC）");
             _mode.Items.Add("hosts（把域名指向 127.0.0.1）");
             _mode.Items.Add("both（两者都用）");
-            _mode.Location = new Point(66, 336);
-            _mode.Size = new Size(372, 24);
+            _mode.Width = 420;
+            _mode.Margin = new Padding(0, 6, 0, 0);
             var cur = Array.IndexOf(ModeKeys, GitHubWebProxy.Mode(cfg));
             _mode.SelectedIndex = cur < 0 ? 0 : cur;
-            Controls.Add(_mode);
+            modeRow.Controls.Add(_mode);
+            Controls.Add(modeRow);
 
             _chkSystem.Text = "同时设置 Windows 系统代理（浏览器走 PAC）";
             _chkSystem.AutoSize = true;
-            _chkSystem.Location = new Point(14, 366);
+            _chkSystem.Location = new Point(24, 540);
             _chkSystem.Checked = cfg.Bool("githubWebProxySystemProxy", true);
             Controls.Add(_chkSystem);
 
             _lblPac.AutoSize = true;
             _lblPac.ForeColor = SystemColors.GrayText;
-            _lblPac.Location = new Point(14, 392);
+            _lblPac.Location = new Point(24, 578);
             _lblPac.Text = "PAC 地址: " + GitHubWebProxy.PacUrl(cfg);
             Controls.Add(_lblPac);
 
-            var ok = new Button();
-            ok.Text = "确定";
-            ok.Size = new Size(80, 30);
-            ok.Location = new Point(268, 430);
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 72, Padding = new Padding(24, 16, 24, 16) };
+            var right = new FlowLayoutPanel();
+            right.Dock = DockStyle.Right;
+            right.AutoSize = true;
+            right.WrapContents = false;
+            right.FlowDirection = FlowDirection.RightToLeft;
+
+            var ok = Ui.Button("确定", 92);
             ok.Click += delegate
             {
                 var picked = new List<string>();
@@ -2944,18 +3117,16 @@ namespace CfipClient
                 Mode = ModeKeys[Math.Max(0, _mode.SelectedIndex)];
                 _cfg.Set("githubWebProxyMode", Mode);
                 _cfg.Set("githubWebProxySystemProxy", _chkSystem.Checked ? "true" : "false");
-                try { _cfg.Save(); } catch (Exception ex) { try { log.Write("[设置] 保存失败: " + ex.Message); } catch { } }
+                try { _cfg.Save(); } catch (Exception ex) { try { if (log != null) log.Write("[设置] 保存失败: " + ex.Message); } catch { } }
                 DialogResult = DialogResult.OK;
                 Close();
             };
-            Controls.Add(ok);
-
-            var cancel = new Button();
-            cancel.Text = "取消";
-            cancel.Size = new Size(80, 30);
-            cancel.Location = new Point(358, 430);
+            var cancel = Ui.Button("取消", 92);
             cancel.DialogResult = DialogResult.Cancel;
-            Controls.Add(cancel);
+            right.Controls.Add(ok);
+            right.Controls.Add(cancel);
+            bottom.Controls.Add(right);
+            Controls.Add(bottom);
 
             AcceptButton = ok;
             CancelButton = cancel;
