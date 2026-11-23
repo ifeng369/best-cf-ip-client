@@ -1004,6 +1004,15 @@ namespace CfipClient
                     var passed = ProbeDomain(cfg, d, cands, conc, log);
                     probed += Math.Min(cands.Count, 24);
 
+                    // 该组一个可用 IP 都没有：间隔后整组重测一次（抖动量大多个候选全灭）
+                    if (passed.Count == 0)
+                    {
+                        log.Write("[retry] " + d + " 本轮无可用 IP，重测一次");
+                        Thread.Sleep(800);
+                        passed = ProbeDomain(cfg, d, cands, conc, log);
+                        probed += Math.Min(cands.Count, 24);
+                    }
+
                     if (passed.Count == 0)
                     {
                         if (old != null)

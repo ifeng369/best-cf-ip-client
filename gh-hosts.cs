@@ -342,6 +342,32 @@ namespace CfipClient
                     });
                 }
                 catch (Exception ex) { _log.Write("[warn] 延迟检测异常: " + ex.Message); }
+
+                // 某个域名整组都没有可用 IP 时，这组再测一次
+                try
+                {
+                    var okDoms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var rr in res) if (rr[4] != "-1") okDoms.Add(rr[2]);
+                    var retryRows = new List<string[]>();
+                    foreach (var t in targets) if (!okDoms.Contains(t[1])) retryRows.Add(t);
+                    if (retryRows.Count > 0)
+                    {
+                        Thread.Sleep(600);
+                        _log.Write("[retry] " + retryRows.Count + " 个候选所属域名无可用 IP，重测一次");
+                        Parallel.ForEach(retryRows, new ParallelOptions { MaxDegreeOfParallelism = conc }, delegate(string[] row)
+                        {
+                            var p2 = GitHubHosts.Probe(_cfg, row[1], row[2]);
+                            int ms2 = p2.Ok ? (int)(p2.TlsMs + p2.TtfbMs) : -1;
+                            string text2 = p2.Ok ? ms2 + " ms" : "失败";
+                            lock (res)
+                            {
+                                for (int i = res.Count - 1; i >= 0; i--) if (res[i][0] == row[0]) res.RemoveAt(i);
+                                res.Add(new[] { row[0], text2, row[1], row[2], ms2.ToString() });
+                            }
+                        });
+                    }
+                }
+                catch (Exception rex) { _log.Write("[warn] 整组重测异常: " + rex.Message); }
                 if (IsDisposed || res.Count == 0) return;
                 try
                 {
