@@ -1,0 +1,14 @@
+# 构建产物
+*.exe
+*.pdb
+
+# 本机配置与运行状态（含 DPAPI 加密的 GitHub Token，不入库）
+config.ini
+state.ini
+gh-pool-cache.ini
+gh-extra-cache.ini
+logs/
+
+# 图标生成的中间文件
+icon*.png
+icon-*.html
