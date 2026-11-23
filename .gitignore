@@ -12,3 +12,4 @@ logs/
 # 图标生成的中间文件
 icon*.png
 icon-*.html
+gh-proxy-ca.pfx

@@ -1,88 +1,88 @@
 # best-cf-ip client
 
-Windows 托盘客户端（.NET Framework 4.x / WinForms / 单 exe），每小时：
+Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe），包含两个程序：
 
-1. 拉取上游候选列表（jsDelivr → gh.ifeng369.top → raw 依次回退）
-2. 逐个复测：TCP → TLS → `GET /cdn-cgi/trace`（两轮，按延迟排序）
-3. 生成 `best-cf-ip.txt`（格式与仓库 `scripts/update_best_cf_ip.py` 一致）并推送到 `ifeng369/best-cf-ip`
-4. 用最优 IP 覆盖 hosts 里自己的标记块，刷新 DNS 并逐个域名校验
+1. `cfip-client.exe` —— 每小时优选 Cloudflare IP，生成 `best-cf-ip.txt` 推送到 `ifeng369/best-cf-ip`，并把最优 IP 写进 hosts 的 Cloudflare 块
+2. `gh-proxy.exe` —— GitHub 代理：把 GitHub 全部域名在 hosts 里指向 `127.0.0.1`，由本程序在本地 443 端口做 TLS 终结，转发到 Cloudflare Worker（`gh.ifeng369.top`）
 
-另有「GitHub Hosts更新」按钮（或 `--gh`）：为 github.com / api / codeload / raw / assets 这 5 个域名分别探测出可用 IP，写入独立的 `github direct managed` 标记块，实现 GitHub 直连（不走代理）。gist / avatars / objects 因为没有可靠的状态码特征能区分真假边缘，默认不写入 hosts。<
+## 运行
 
-关闭窗口不退出，收进托盘继续按小时运行；托盘菜单可显示主界面 / 立即检测 / 退出。
+```powershell
+.\build.ps1
+
+.\cfip-client.exe              # CF 优选主程序（常驻托盘）
+.\cfip-client.exe --once       # 跑一轮：检测 + 发布 + hosts + GitHub 代理（如有）
+.\cfip-client.exe --dry-run    # 只检测，不发布、不改 hosts
+.\cfip-client.exe --no-hosts   # 不写 hosts
+
+.\gh-proxy.exe                 # GitHub 代理独立运行（常驻托盘）
+.\gh-proxy.exe --from-cfip     # 由 cfip-client 拉起时用（不显示「开机启动」）
+```
+
+两个 exe 都需要管理员权限（写 hosts、装本地根证书），exe 内嵌 `requireAdministrator` 清单，登录自启会弹一次 UAC。
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
-| `cfip-client.cs` | 全部源码（单文件） |
-| `build.ps1` | 用系统自带 csc 编译，零第三方依赖 |
-| `config.ini` | 配置（token 用 DPAPI 加密存本地） |
-| `logs/cfip-YYYYMMDD.log` | 运行日志，保留 14 天 |
-| `state.ini` | 上次运行结果（启动后直接显示，不重跑） |
+| `cfip-client.cs` | 全部公共源码（CF 优选、发布、hosts、代理、配置、日志、托盘） |
+| `gh-proxy.cs` | gh-proxy 程序入口与界面 |
+| `build.ps1` | 调用系统自带 csc 编译两个 exe |
+| `config.sample.ini` | 配置样例（`config.ini` 含 DPAPI 加密 token，不入库） |
+| `state.ini` | 上次运行结果（启动后直接回显，不重跑） |
+| `logs/` | 运行日志，保留 14 天 |
+| `gh-proxy-ca.pfx` | 本地根证书（首次运行自动生成） |
 
-定时完全由程序内部计时器负责（不开计划任务、不写服务）：启动即跑一轮，之后每 `intervalMinutes` 分钟一次；手动点检测则从点击时间重新计时。关闭窗口不退出，程序留在托盘继续跑。
+## Cloudflare IP 优选
 
-## 编译 / 运行
+- 抓取多个源（jsDelivr → gh.ifeng369.top → raw 依次回退），取第一个可用的候选列表
+- 两轮探测：TCP 连接 → TLS 握手（严格校验证书）→ `GET /cdn-cgi/trace`，取 TLS+TTFB 作为分数
+- 生成 `best-cf-ip.txt`（格式与上游脚本一致）推送到 `ifeng369/best-cf-ip`，内容不变则跳过提交
+- 把最优 IP 写进 hosts 的 `# >>> best-cf-ip client managed` 块，写前备份、改后刷新 DNS，IP 抖动时沿用仍可用且分数接近的旧 IP
 
-```powershell
-.\build.ps1
-.\cfip-client.exe              # 带界面，常驻托盘
-.\cfip-client.exe --once       # 跑一轮（检测+发布+hosts）后退出，用于手动验证或外部调度
-.\cfip-client.exe --dry-run    # 只检测，不发布也不改 hosts
-.\cfip-client.exe --no-hosts   # 不写 hosts
-.\cfip-client.exe --gh         # 只更新 GitHub hosts 块后退出（约 20s）
-```
+定时完全由程序内的计时器负责（不用计划任务）。启动不自动跑，之后每 `intervalMinutes` 分钟一轮；手动点按钮会重算下次时间。关窗口收进托盘；托盘菜单可显示界面、立即检测、打开日志、退出。
 
-程序需要管理员权限（写 hosts），exe 已内嵌 `requireAdministrator`；若想开机自启，把 exe 的快捷方式放进启动文件夹即可（登录时会弹一次 UAC）。
+## GitHub 代理（gh-proxy）
+
+工作方式：
+
+1. hosts 写 `127.0.0.1 <域名>`（github.com、www、api、codeload、gist、raw、objects、gist、avatars、camo、media、user-images、private-user-images、github.githubassets.com 共 14 个）
+2. 本程序在 `127.0.0.1:443` 监听，用本地根证书签发的 github.com 证书完成 TLS 终结
+3. 请求改写成 `https://gh.ifeng369.top/https://<原域名><原路径>` 发给 Worker，响应原样回传（含大文件流式转发）
+
+界面：顶部显示代理状态与上游，中间是转发日志（方法、域名、状态码、大小、耗时、速度），底部是「启动/停止代理」「打开 hosts」「开机启动」与实时速度/连接数/累计流量。关窗口收进托盘，退出时自动停止监听并移除 hosts 代理块。
+
+首次启用会把本地根证书装进「受信任的根证书颁发机构」（`gh-proxy-ca.pfx` 保存在程序目录，可随时删除并重装）。
+
+注意事项：
+
+- 代理必须运行：github 域名全部指向 127.0.0.1，程序没开时 GitHub 无法访问。程序启动时会按配置自动启动；配置关闭或启动失败会自动清掉 hosts 代理块
+- 用 Windows schannel 的工具（curl / git）会因本地根证书没有吊销列表报 `0x80092012 无法检查吊销`：
+  - `curl --ssl-no-revoke`
+  - `git config --global http.schannelCheckRevoke false`（并把 `http.sslBackend` 设为 `schannel`，OpenSSL 不读 Windows 根证书库）
+- 浏览器不受影响，无需任何设置
 
 ## 配置要点（config.ini）
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `sourceUrls` | 三个镜像用 `\|` 分隔 | 逐个回退 |
-| `probeHost` / `probePath` | `best-cf-ip.ifeng369.top` / `/cdn-cgi/trace` | 复测探针（纯边缘，不经过 worker） |
-| `concurrency` | 32 | 并发探测数（实测 200 会因本机排队造成假超时，通过数反而变少） |
-| `round2Top` | 0 | 第二轮复测数量，0 = 第一轮通过的全部复测 |
-| `round2Concurrency` | 32 | 第二轮复测并发（比第一轮低，测得准） |
-| `maxTtfbMs` | 6000 | 首字超时阈值 |
-| `minPass` | 15 | 达标数不足则本轮作废，不覆盖远端 |
-| `topN` | 0 | 写入文件的 IP 数量，0 = 通过的全部保留 |
-| `tokenDpapi` | — | PAT 的 DPAPI 密文，用程序/脚本写入，不要手填明文 |
-| `hostsDomains` | 15 个域名 | 用 `\|` 分隔 |
-| `intervalMinutes` | 60 | 定时周期；手动检测后从手动时间重新计时 |
-| `startMinimized` | false | 启动即最小化到托盘 |
-| `githubDomains` | 5 个域名 | 用 `\|` 分隔，每个域名单独探测 |
-| `githubDohUrls` | doh.pub | DoH 源（Google / Cloudflare / Quad9 与阿里、360 在国内会返回污染地址，不要加回来） |
-| `githubMetaUrl` | `https://api.github.com/meta` | 官方 IP 段，作为候选补充 |
-| `githubConcurrency` | 6 | GitHub 探测并发（写入 hosts 时用） |
-| `githubProbeParallel` | 8 | gh-hosts 列表延迟检测并发上限（1~32，太大易把好 IP 误测成失败） |
-| `githubExtraSources` | maxiaof、ineo6 两个 hosts 文件 | 额外 IP 源（标准 hosts 格式，`|` 分隔多个），拉取顺序 gh.ifeng369.top → jsDelivr → raw |
-| `githubExtraCacheMinutes` | 30 | 额外源本地缓存 `gh-extra-cache.ini` 有效期，0 表示每次都拉 |
-| `githubConnectTimeoutMs` / `githubHttpTimeoutMs` | 1500 / 3500 | GitHub 探测超时 |
-| `githubAutoUpdate` | true | 定时刷新 GitHub hosts（false 则只能手点按钮或 `--gh`） |
-| `githubHostsIps` | 3 | 每个域名写几条候选 IP，系统按顺序自动换 |
-| `githubHostsRefreshMinutes` | 5 | GitHub hosts 独立复测间隔（分钟）；设 0 退回每小时随 CF 一轮 |
+| `sourceUrls` | jsDelivr\|gh.ifeng369.top\|raw | CF IP 列表源，`|` 分隔依次回退 |
+| `probeHost` / `probePath` | best-cf-ip.ifeng369.top / /cdn-cgi/trace | 探测目标 |
+| `concurrency` / `round2Concurrency` | 32 / 32 | 两轮并发 |
+| `minPass` | 15 | 最少通过数 |
+| `intervalMinutes` | 60 | 定时检测间隔 |
+| `runOnStart` | false | 启动是否立刻跑一轮 |
+| `repoOwner` / `repoName` / `repoPath` | ifeng369 / best-cf-ip / best-cf-ip.txt | 发布目标 |
+| `tokenDpapi` | — | GitHub PAT，程序内 DPAPI 加密保存 |
+| `hostsEnabled` | true | 是否写 Cloudflare hosts 块 |
+| `hostsDomains` | … | 写入 Cloudflare 块的域名列表 |
+| `githubWebProxy` | true | 是否启用 GitHub 本地代理 |
+| `githubWebProxyPort` | 443 | 本地监听端口 |
+| `githubWebProxyUpstream` | https://gh.ifeng369.top | Worker 上游 |
+| `logKeepDays` | 14 | 日志保留天数 |
 
-GitHub 探测规则：候选来自 上轮 IP + 种子 IP（20.6.7.17、20.205.243.168/165、140.82.112.3/113.3、185.199.x）+ DoH + 官方 meta 段；TCP → TLS（严格校验 SNI）→ 发请求（200 时读完响应体，能发现“探测通、传一半被掐”）；现用 IP 仍可用且不差于最优 2.2 倍就沿用；写入 hosts 后按域名逐个复验，失败优先退回上轮 IP。
+## 说明
 
-## hosts 块
-
-```text
-# >>> best-cf-ip client managed (do not edit) >>>
-104.17.157.241 gh.ifeng369.top
-...
-# <<< best-cf-ip client managed <<<
-```
-
-只动这一段，其余内容原样保留；改前备份到 `C:\Windows\System32\drivers\etc\backup\hosts.<时间>`（保留最近 5 份）。
-
-GitHub 直连用另一段，互不影响：
-
-```text
-# >>> github direct managed (do not edit) >>>
-57.155.223.240 github.com
-20.205.243.168 api.github.com
-...
-# <<< github direct managed <<<
-```
+- 编译用系统自带 `csc.exe`（`C:\Windows\Microsoft.NET\Framework64\v4.0.30319`），零第三方依赖
+- 源码为 C# 5 语法（csc 4.8 默认），不能用 `out var`、不能在 catch 中 await
+- 推送更新：`git -c http.version=HTTP/1.1 -c http.sslBackend=schannel push`（默认 OpenSSL 后端在本机会握手失败）

@@ -13,6 +13,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -157,6 +158,9 @@ namespace CfipClient
             d["githubExtraCacheMinutes"] = "30";
             d["githubConcurrency"] = "6";
             d["githubProbeParallel"] = "8";
+            d["githubWebProxy"] = "false";
+            d["githubWebProxyPort"] = "443";
+            d["githubWebProxyUpstream"] = "https://gh.ifeng369.top";
             d["githubConnectTimeoutMs"] = "1500";
             d["githubHttpTimeoutMs"] = "3500";
             d["githubAutoUpdate"] = "true";
@@ -639,6 +643,8 @@ namespace CfipClient
         private const string End = "# <<< best-cf-ip client managed <<<";
         private const string GhBegin = "# >>> github direct managed (do not edit) >>>";
         private const string GhEnd = "# <<< github direct managed <<<";
+        private const string PxBegin = "# >>> github web proxy managed (do not edit) >>>";
+        private const string PxEnd = "# <<< github web proxy managed <<<";
 
         public static string HostsPath
         {
@@ -832,6 +838,56 @@ namespace CfipClient
             res.Message = "GitHub hosts 已更新（" + lines.Count + " 个域名）";
             log.Write(res.Message);
             return res;
+        }
+
+        public static ApplyResult ApplyWebProxy(Config cfg, List<string> lines, Logger log)
+        {
+            var res = new ApplyResult();
+            var path = HostsPath;
+            Encoding enc;
+            string text;
+            if (!TryRead(path, out text, out enc)) { res.Message = "无法读取 hosts"; return res; }
+
+            var nl = text.IndexOf("\r\n") >= 0 ? "\r\n" : "\n";
+            string next;
+            if (lines == null || lines.Count == 0)
+            {
+                next = Regex.Replace(text,
+                    Regex.Escape(PxBegin) + "[\\s\\S]*?" + Regex.Escape(PxEnd) + "\\s*(\\r?\\n)?", "");
+            }
+            else
+            {
+                var block = new StringBuilder();
+                block.Append(PxBegin).Append(nl);
+                foreach (var l in lines) block.Append(l).Append(nl);
+                block.Append(PxEnd).Append(nl);
+                next = ReplaceBlock(text, PxBegin, PxEnd, block.ToString(), nl);
+            }
+
+            if (next == text) { res.Ok = true; res.Message = "网页代理 hosts 无需变更"; return res; }
+
+            try
+            {
+                Backup(path, log);
+                File.WriteAllText(path, next, enc);
+            }
+            catch (Exception ex) { res.Message = "写入 hosts 失败: " + ex.Message; return res; }
+
+            FlushDns();
+            res.Ok = true;
+            res.Changed = true;
+            res.Message = (lines == null || lines.Count == 0)
+                ? "已移除 GitHub 网页代理 hosts 记录"
+                : "已写入 GitHub 网页代理 hosts（" + lines.Count + " 条）";
+            log.Write(res.Message);
+            return res;
+        }
+
+        /// <summary>启用了网页代理时，这些域名走 127.0.0.1，不再写直连 IP。</summary>
+        public static bool IsProxiedDomain(Config cfg, string domain)
+        {
+            if (!cfg.Bool("githubWebProxy", false)) return false;
+            return GitHubWebProxy.Covers(domain);
         }
 
         private static bool Verify(string domain)
@@ -1069,7 +1125,8 @@ namespace CfipClient
                         ips.Add(cand.Ip);
                     }
                     r.Map[d] = pick.Ip;
-                    foreach (var ipx in ips) lines.Add(ipx + " " + d);
+                    if (!HostsManager.IsProxiedDomain(cfg, d))
+                        foreach (var ipx in ips) lines.Add(ipx + " " + d);
                     log.Write("  " + d + " -> " + string.Join(" / ", ips.ToArray()) + "（TLS " + pick.TlsMs.ToString("0") + "ms  TTFB " + pick.TtfbMs.ToString("0") + "ms" +
                               (pick == best ? "" : "，沿用") + "）");
                 }
@@ -1145,7 +1202,8 @@ namespace CfipClient
                             okIps.Add(ipx);
                         }
                         if (okIps.Count > 0) r.Map[dom] = okIps[0];
-                        foreach (var ipx in okIps) finalLines.Add(ipx + " " + dom);
+                        if (!HostsManager.IsProxiedDomain(cfg, dom))
+                            foreach (var ipx in okIps) finalLines.Add(ipx + " " + dom);
                     }
 
                     if (!finalLines.SequenceEqual(lines)) changed = true;
@@ -1653,6 +1711,419 @@ namespace CfipClient
         }
     }
 
+    /// <summary>方案 1：hosts 把 github.com 指向 127.0.0.1，本地 443 反向代理转发到 gh.ifeng369.top。</summary>
+    internal static class GitHubWebProxy
+    {
+        private static readonly object Sync = new object();
+        private static readonly string[] Domains = {
+            "github.com",
+            "www.github.com",
+            "api.github.com",
+            "codeload.github.com",
+            "gist.github.com",
+            "raw.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "gist.githubusercontent.com",
+            "avatars.githubusercontent.com",
+            "camo.githubusercontent.com",
+            "media.githubusercontent.com",
+            "user-images.githubusercontent.com",
+            "private-user-images.githubusercontent.com",
+            "github.githubassets.com"
+        };
+
+        public static bool Covers(string domain)
+        {
+            if (string.IsNullOrEmpty(domain)) return false;
+            foreach (var d in Domains)
+                if (string.Equals(d, domain, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+        private static TcpListener _listener;
+        private static Thread _accept;
+        private static X509Certificate2 _leaf;
+        private static Config _cfg;
+        private static Logger _log;
+        private static volatile bool _running;
+
+        public static bool IsRunning { get { return _running; } }
+
+        // ---- 转发日志与流量统计（gh-proxy 界面读取） ----
+        public static long TotalBytes;
+        private static int _active;
+        private static readonly System.Collections.Concurrent.ConcurrentQueue<string> _logQueue =
+            new System.Collections.Concurrent.ConcurrentQueue<string>();
+
+        public static int Active { get { return _active; } }
+
+        public static string[] DrainLog(int max)
+        {
+            var list = new List<string>();
+            string s;
+            while (list.Count < max && _logQueue.TryDequeue(out s)) list.Add(s);
+            return list.ToArray();
+        }
+
+        private static void Enqueue(string line)
+        {
+            while (_logQueue.Count > 1500) { string tmp; _logQueue.TryDequeue(out tmp); }
+            _logQueue.Enqueue(DateTime.Now.ToString("HH:mm:ss") + " " + line);
+        }
+
+        private static string Upstream(Config cfg)
+        {
+            return cfg.Str("githubWebProxyUpstream", "https://gh.ifeng369.top").TrimEnd('/');
+        }
+
+        public static bool Start(Config cfg, Logger log)
+        {
+            lock (Sync)
+            {
+                if (_running) return true;
+                _cfg = cfg;
+                _log = log;
+                try
+                {
+                    var root = EnsureRoot(log);
+                    if (root == null) { log.Write("[webproxy] CA prepare failed, not enabled"); try { HostsManager.ApplyWebProxy(cfg, new List<string>(), log); } catch { } return false; }
+                    _leaf = CreateLeaf(root);
+                    int port = cfg.Int("githubWebProxyPort", 443);
+                    _listener = new TcpListener(IPAddress.Loopback, port);
+                    _listener.Start(100);
+                    _running = true;
+                }
+                catch (Exception ex)
+                {
+                    log.Write("[webproxy] 启动失败: " + ex.Message);
+                    _running = false;
+                    try { if (_listener != null) _listener.Stop(); } catch { }
+                    _listener = null;
+                    try { HostsManager.ApplyWebProxy(cfg, new List<string>(), log); } catch { }
+                    return false;
+                }
+
+                var lines = new List<string>();
+                foreach (var d in Domains) lines.Add("127.0.0.1 " + d);
+                var r = HostsManager.ApplyWebProxy(cfg, lines, log);
+                if (!r.Ok) log.Write("[webproxy] 写 hosts 失败: " + r.Message);
+
+                // 直连块里同一域名必须剔除，否则 DNS 会返回两条并可能先试到已失效的直连 IP
+                try
+                {
+                    var ghLines = HostsManager.ReadGhLines();
+                    var kept = new List<string>();
+                    foreach (var gl in ghLines)
+                    {
+                        int sp = gl.IndexOf(' ');
+                        if (sp <= 0) continue;
+                        string gd = gl.Substring(sp + 1).Trim();
+                        if (HostsManager.IsProxiedDomain(cfg, gd)) continue;
+                        kept.Add(gl);
+                    }
+                    if (kept.Count != ghLines.Count)
+                    {
+                        var rg = HostsManager.ApplyGh(cfg, kept, log);
+                        log.Write("[webproxy] 直连块已剔除被代理域名（保留 " + kept.Count + " 条）" + (rg.Ok ? "" : " 写入失败: " + rg.Message));
+                    }
+                }
+                catch (Exception gex) { log.Write("[webproxy] 清理直连块失败: " + gex.Message); }
+
+                _accept = new Thread(AcceptLoop);
+                _accept.IsBackground = true;
+                _accept.Name = "github-webproxy";
+                _accept.Start();
+                log.Write("[webproxy] 已启动 127.0.0.1:" + cfg.Int("githubWebProxyPort", 443) + " -> " + Upstream(cfg));
+                return true;
+            }
+        }
+
+        public static void Stop(Config cfg, Logger log)
+        {
+            lock (Sync)
+            {
+                if (!_running) return;
+                _running = false;
+                try { if (_listener != null) _listener.Stop(); } catch { }
+                _listener = null;
+                try { HostsManager.ApplyWebProxy(cfg, new List<string>(), log); } catch { }
+                log.Write("[webproxy] 已停止，hosts 代理记录已移除");
+            }
+        }
+
+        private static void AcceptLoop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    var c = _listener.AcceptTcpClient();
+                    Task.Factory.StartNew(delegate { Handle(c); });
+                }
+                catch
+                {
+                    if (!_running) break;
+                    Thread.Sleep(200);
+                }
+            }
+        }
+
+        private static void Handle(object state)
+        {
+            var client = (TcpClient)state;
+            Interlocked.Increment(ref _active);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string logMethod = "-", logHost = "-", logTarget = "-", logStatus = "-";
+            long logBytes = 0;
+            try
+            {
+                client.ReceiveTimeout = 120000;
+                client.SendTimeout = 120000;
+                using (client)
+                using (var ssl = new SslStream(client.GetStream(), false))
+                {
+                    ssl.AuthenticateAsServer(_leaf, false, SslProtocols.Tls12 | SslProtocols.Tls13, false);
+                    var headBytes = ReadHeaders(ssl, 65536);
+                    if (headBytes == null || headBytes.Length == 0) return;
+                    var head = Encoding.ASCII.GetString(headBytes);
+                    var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                    if (lines.Length == 0) return;
+                    var parts = lines[0].Split(' ');
+                    if (parts.Length < 3) return;
+                    var method = parts[0];
+                    var target = parts[1];
+
+                    var host = "github.com";
+                    var forward = new StringBuilder();
+                    int contentLen = 0;
+                    for (int i = 1; i < lines.Length; i++)
+                    {
+                        var ln = lines[i];
+                        if (ln.Length == 0) continue;
+                        int c = ln.IndexOf(':');
+                        if (c <= 0) continue;
+                        var name = ln.Substring(0, c).Trim();
+                        var val = ln.Substring(c + 1).Trim();
+                        if (name.Equals("Host", StringComparison.OrdinalIgnoreCase)) { host = val; continue; }
+                        if (name.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (name.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int n;
+                            if (int.TryParse(val, out n)) contentLen = n;
+                        }
+                        forward.Append(name).Append(": ").Append(val).Append("\r\n");
+                    }
+
+                    logMethod = method;
+                    logHost = host;
+                    logTarget = target;
+
+                    byte[] body = null;
+                    if (contentLen > 0)
+                    {
+                        body = new byte[contentLen];
+                        int read = 0;
+                        while (read < contentLen)
+                        {
+                            int n = ssl.Read(body, read, contentLen - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                    }
+
+                    var upstream = Upstream(_cfg);
+                    var upHost = new Uri(upstream).Host;
+                    var upPath = "/https://" + host + (target.StartsWith("/") ? target : "/" + target);
+
+                    var sb = new StringBuilder();
+                    sb.Append(method).Append(' ').Append(upPath).Append(" HTTP/1.1\r\n");
+                    sb.Append("Host: ").Append(upHost).Append("\r\n");
+                    sb.Append(forward.ToString());
+                    sb.Append("Connection: close\r\n\r\n");
+
+                    using (var tcp = new TcpClient())
+                    {
+                        tcp.Connect(upHost, 443);
+                        tcp.ReceiveTimeout = 120000;
+                        tcp.SendTimeout = 120000;
+                        using (var ns = new SslStream(tcp.GetStream(), false))
+                        {
+                            ns.AuthenticateAsClient(upHost);
+                            var outHead = Encoding.ASCII.GetBytes(sb.ToString());
+                            ns.Write(outHead, 0, outHead.Length);
+                            if (body != null && body.Length > 0) ns.Write(body, 0, body.Length);
+                            ns.Flush();
+
+                            var resHeadBytes = ReadHeaders(ns, 65536);
+                            if (resHeadBytes == null) return;
+                            var resHeadText = Encoding.ASCII.GetString(resHeadBytes);
+                            var stm = Regex.Match(resHeadText, "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
+                            if (stm.Success) logStatus = stm.Groups["c"].Value;
+                            var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText));
+                            ssl.Write(resOut, 0, resOut.Length);
+                            ssl.Flush();
+
+                            var buf = new byte[65536];
+                            int n2;
+                            while ((n2 = ns.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                ssl.Write(buf, 0, n2);
+                                ssl.Flush();
+                                logBytes += n2;
+                                Interlocked.Add(ref TotalBytes, n2);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logStatus = "ERR";
+                try { if (_log != null) _log.Write("[webproxy] 请求失败: " + ex.Message); } catch { }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _active);
+                sw.Stop();
+                double kb = logBytes / 1024.0;
+                double secs = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                Enqueue(logMethod + " " + logHost + logTarget + "  " + logStatus + "  " +
+                        kb.ToString("0.#") + " KB  " + sw.ElapsedMilliseconds + " ms  " +
+                        (kb / secs).ToString("0.#") + " KB/s");
+            }
+        }
+
+        private static byte[] ReadHeaders(Stream s, int max)
+        {
+            var ms = new MemoryStream();
+            int st = 0;
+            while (ms.Length < max)
+            {
+                int b = s.ReadByte();
+                if (b < 0) break;
+                ms.WriteByte((byte)b);
+                if (b == '\r' && (st == 0 || st == 2)) st++;
+                else if (b == '\n' && (st == 1 || st == 3))
+                {
+                    st++;
+                    if (st == 4) break;
+                }
+                else st = 0;
+            }
+            return ms.Length == 0 ? null : ms.ToArray();
+        }
+
+        private static string RewriteResponse(string head)
+        {
+            var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            var sb = new StringBuilder();
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var ln = lines[i];
+                if (ln.Length == 0) continue;
+                int c = ln.IndexOf(':');
+                if (c > 0)
+                {
+                    var name = ln.Substring(0, c);
+                    var val = ln.Substring(c + 1).Trim();
+                    if (name.Equals("Location", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (val.StartsWith("/https://") || val.StartsWith("/http://")) val = val.Substring(1);
+                        ln = name + ": " + val;
+                    }
+                    else if (name.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                             name.Equals("Keep-Alive", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+                sb.Append(ln).Append("\r\n");
+            }
+            sb.Append("Connection: close\r\n\r\n");
+            return sb.ToString();
+        }
+
+        private static string CaPath()
+        {
+            var dir = Path.GetDirectoryName(Application.ExecutablePath);
+            return Path.Combine(dir, "gh-proxy-ca.pfx");
+        }
+
+        private static X509Certificate2 EnsureRoot(Logger log)
+        {
+            var pfx = CaPath();
+            X509Certificate2 root = null;
+            try
+            {
+                if (File.Exists(pfx)) root = new X509Certificate2(pfx, "ghproxy", X509KeyStorageFlags.Exportable);
+            }
+            catch (Exception ex) { log.Write("[webproxy] 读取根证书失败: " + ex.Message); }
+
+            if (root == null)
+            {
+                using (var rsa = RSA.Create(2048))
+                {
+                    var req = new CertificateRequest("CN=gh-proxy local root", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                    req.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+                    req.CertificateExtensions.Add(new X509KeyUsageExtension(
+                        X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign | X509KeyUsageFlags.DigitalSignature, true));
+                    req.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(req.PublicKey, false));
+                    root = req.CreateSelfSigned(DateTimeOffset.Now.AddDays(-1), DateTimeOffset.Now.AddYears(10));
+                }
+                File.WriteAllBytes(pfx, root.Export(X509ContentType.Pfx, "ghproxy"));
+                log.Write("[webproxy] 已生成本地根证书 " + pfx);
+            }
+
+            try
+            {
+                var pub = new X509Certificate2(root.Export(X509ContentType.Cert));
+                var store = new X509Store(StoreName.Root, StoreLocation.LocalMachine);
+                store.Open(OpenFlags.ReadWrite);
+                if (store.Certificates.Find(X509FindType.FindByThumbprint, pub.Thumbprint, false).Count == 0)
+                {
+                    store.Add(pub);
+                    log.Write("[webproxy] 本地根证书已装入「受信任的根证书颁发机构」");
+                }
+                store.Close();
+            }
+            catch (Exception ex)
+            {
+                log.Write("[webproxy] 安装根证书失败（需管理员）: " + ex.Message);
+                return null;
+            }
+
+            return root;
+        }
+
+        private static X509Certificate2 CreateLeaf(X509Certificate2 root)
+        {
+            using (var rsa = RSA.Create(2048))
+            {
+                var req = new CertificateRequest("CN=github.com", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                var san = new SubjectAlternativeNameBuilder();
+                foreach (var d in Domains) san.AddDnsName(d);
+                san.AddDnsName("*.githubusercontent.com");
+                san.AddDnsName("*.githubassets.com");
+                req.CertificateExtensions.Add(san.Build());
+                req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+                req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+                    new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
+                req.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(req.PublicKey, false));
+
+                var rootKey = root.GetRSAPrivateKey();
+                var sig = X509SignatureGenerator.CreateForRSA(rootKey, RSASignaturePadding.Pkcs1);
+                var serial = new byte[8];
+                using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(serial);
+                var cert = req.Create(root.SubjectName, sig, DateTimeOffset.Now.AddDays(-1),
+                                      DateTimeOffset.Now.AddYears(3), serial);
+                var withKey = cert.CopyWithPrivateKey(rsa);
+                // 必须经 PFX 再导入一次，否则 SChannel 认不到临时私钥（握手报「安全通道没有可用的凭据」）
+                return new X509Certificate2(withKey.Export(X509ContentType.Pfx, "ghproxy"), "ghproxy",
+                                            X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.Exportable);
+            }
+        }
+    }
+
     internal class MainForm : Form
     {        private readonly Config _cfg;
         private readonly Logger _log;
@@ -1670,7 +2141,6 @@ namespace CfipClient
         private readonly Button _btnHosts = new Button();
         private readonly CheckBox _chkStartup = new CheckBox();
         private readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
-        private readonly System.Windows.Forms.Timer _ghTimer = new System.Windows.Forms.Timer();
         private readonly NotifyIcon _tray = new NotifyIcon();
         private DateTime _nextRun = DateTime.MinValue;
         private bool _busy;
@@ -1716,7 +2186,7 @@ namespace CfipClient
                 WrapContents = false,
                 Padding = new Padding(0, 4, 0, 0)
             };
-            _btnGhHosts.Text = "GitHub Hosts";
+            _btnGhHosts.Text = "GitHub 代理";
             _btnGhHosts.Size = new Size(140, 32);
             _btnGhHosts.Margin = new Padding(0);
             _btnGhHosts.Click += BtnGhHostsClick;
@@ -1826,19 +2296,6 @@ namespace CfipClient
             _timer.Tick += TimerTick;
             _timer.Start();
 
-            // GitHub hosts 单独高频复测：IP 抖动是分钟级的，等一小时就白屏一小时
-            int ghMin = _cfg.Int("githubHostsRefreshMinutes", 5);
-            if (_cfg.Bool("githubAutoUpdate", true) && ghMin > 0)
-            {
-                _ghTimer.Interval = Math.Max(1, ghMin) * 60000;
-                _ghTimer.Tick += delegate
-                {
-                    if (_busy) return;
-                    _log.Write("[gh] 定时复测（每 " + ghMin + " 分钟）");
-                    RunGhUpdate();
-                };
-                _ghTimer.Start();
-            }
 
             BuildTray();
 
@@ -1929,7 +2386,10 @@ namespace CfipClient
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
-            if (_reallyExit) return;
+            if (_reallyExit)
+            {
+                return;
+            }
             // 点 X 不退出，收进托盘继续按小时运行
             e.Cancel = true;
             Hide();
@@ -1994,10 +2454,10 @@ namespace CfipClient
         {
             try
             {
-                var exe = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "gh-hosts.exe");
+                var exe = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "gh-proxy.exe");
                 if (!File.Exists(exe))
                 {
-                    MessageBox.Show(this, "未找到 gh-hosts.exe（应与本程序放在同一目录）。", "GitHub Hosts",
+                    MessageBox.Show(this, "未找到 gh-proxy.exe（应与本程序放在同一目录）。", "GitHub 代理",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -2005,44 +2465,7 @@ namespace CfipClient
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "GitHub Hosts", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
-
-        private void RunGhUpdate()
-        {
-            if (_busy) return;
-            _busy = true;
-            _btnRun.Enabled = false;
-            _btnProbe.Enabled = false;
-            _lblState.Text = "状态: GitHub hosts 检测中…";
-
-            Task.Run(delegate
-            {
-                var r = GitHubHosts.Run(_cfg, _log);
-                try
-                {
-                    if (!IsDisposed) BeginInvoke(new Action(delegate { ApplyGhResult(r); }));
-                }
-                catch { }
-            });
-        }
-
-        private void ApplyGhResult(GitHubHosts.GhResult r)
-        {
-            _busy = false;
-            _btnRun.Enabled = true;
-            _btnProbe.Enabled = true;
-            _lblState.Text = r.Ok ? "状态: 正常" : "状态: GitHub hosts 失败 - " + r.Error;
-            _lblState.ForeColor = r.Ok ? Color.FromArgb(20, 130, 60) : Color.Firebrick;
-            _lblInfo.Text = "GitHub hosts: 可用 " + r.Map.Count + "/" + r.Domains + " 个域名，探测 " + r.Probed + " 次";
-
-            if (!Visible)
-            {
-                if (r.Ok)
-                    ShowBalloon("GitHub hosts 已更新", r.Map.Count + " 个域名，" + (r.HostsChanged ? "hosts 已写入" : "hosts 无变化"), ToolTipIcon.Info);
-                else
-                    ShowBalloon("GitHub hosts 失败", r.Error, ToolTipIcon.Warning);
+                MessageBox.Show(this, ex.Message, "GitHub 代理", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -2066,19 +2489,6 @@ namespace CfipClient
             {
                 var result = await Pipeline.Run(_cfg, _log, publish, _cfg.Bool("hostsEnabled", true), onEach);
 
-                // GitHub hosts 跟着每小时一起刷，省得手动点（githubAutoUpdate=false 可关；
-                // 配了 githubHostsRefreshMinutes>0 时由独立高频定时器负责，这里就不再重复跑）
-                if (_cfg.Bool("githubAutoUpdate", true) && _cfg.Int("githubHostsRefreshMinutes", 5) <= 0)
-                {
-                    try
-                    {
-                        var gh = GitHubHosts.Run(_cfg, _log);
-                        _log.Write("[gh] 自动更新: " + (gh.Ok
-                            ? "可用 " + gh.Map.Count + "/" + gh.Domains + " 个域名" + (gh.HostsChanged ? "（已更新）" : "（无变化）")
-                            : "失败 " + gh.Error));
-                    }
-                    catch (Exception gex) { _log.Write("[warn] GitHub hosts 自动更新异常: " + gex.Message); }
-                }
 
                 try
                 {
@@ -2233,16 +2643,6 @@ namespace CfipClient
                 {
                     var r = Pipeline.Run(cfg, log, !dry, !dry && !noHosts, null).GetAwaiter().GetResult();
                     if (!dry) { try { StateStore.Save(r); } catch { } }
-                    if (!dry && cfg.Bool("githubAutoUpdate", true))
-                    {
-                        try
-                        {
-                            var g = GitHubHosts.Run(cfg, log);
-                            Console.WriteLine("[gh] ok=" + g.Ok + " domains=" + g.Map.Count + "/" + g.Domains +
-                                              " changed=" + g.HostsChanged);
-                        }
-                        catch (Exception gex) { Console.WriteLine("[gh][warn] " + gex.Message); }
-                    }
                     Console.WriteLine("");
                     Console.WriteLine("[result] success=" + r.Success + " candidates=" + r.Candidates + " r1=" + r.Round1Pass +
                                       " r2=" + r.Round2Pass + " publish=" + r.PublishState + " best=" + r.BestIp +

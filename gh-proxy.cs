@@ -1,0 +1,293 @@
+// GitHub 代理工具（gh-proxy）：把 GitHub 全域名经 hosts 指向 127.0.0.1，
+// 由本程序在 127.0.0.1:443 上做 TLS 终结并转发到 Cloudflare Worker（gh.ifeng369.top）。
+// 可独立运行，也可被 cfip-client.exe 用 --from-cfip 拉起。
+using System;
+using System.Drawing;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace CfipClient
+{
+    internal static class GhProxyProgram
+    {
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            bool fromCfip = args != null && Array.IndexOf(args, "--from-cfip") >= 0;
+            var dir = Path.GetDirectoryName(Application.ExecutablePath);
+            var cfgPath = Path.Combine(dir, "config.ini");
+            var cfg = File.Exists(cfgPath) ? Config.Load(cfgPath) : Config.CreateDefault(cfgPath);
+            var logDir = Path.Combine(dir, "logs");
+            Logger.Prune(logDir, cfg.Int("logKeepDays", 14));
+            var log = new Logger(Path.Combine(logDir, "gh-proxy-" + DateTime.Now.ToString("yyyyMMdd") + ".log"));
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new GhProxyForm(cfg, log, fromCfip));
+            return 0;
+        }
+    }
+
+    internal class GhProxyForm : Form
+    {
+        private const string StartupValueName = "gh-proxy";
+
+        private readonly Config _cfg;
+        private readonly Logger _log;
+        private readonly bool _fromCfip;
+
+        private readonly Label _lblState = new Label();
+        private readonly Label _lblUpstream = new Label();
+        private readonly TextBox _logBox = new TextBox();
+        private readonly Button _btnToggle = new Button();
+        private readonly Button _btnHosts = new Button();
+        private readonly CheckBox _chkStartup = new CheckBox();
+        private readonly Label _lblSpeed = new Label();
+        private readonly NotifyIcon _tray = new NotifyIcon();
+        private readonly System.Windows.Forms.Timer _tick = new System.Windows.Forms.Timer();
+
+        private long _lastBytes;
+        private DateTime _lastAt = DateTime.Now;
+        private bool _busy;
+        private bool _reallyExit;
+
+        public GhProxyForm(Config cfg, Logger log, bool fromCfip)
+        {
+            _cfg = cfg;
+            _log = log;
+            _fromCfip = fromCfip;
+
+            Text = "GitHub 代理";
+            ClientSize = new Size(900, 560);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            Icon = AppIcon.Load();
+
+            var top = new Panel { Dock = DockStyle.Top, Height = 62, Padding = new Padding(12, 8, 12, 4) };
+            _lblState.AutoSize = true;
+            _lblState.Location = new Point(12, 10);
+            _lblState.Font = new Font(Font.FontFamily, Font.Size, FontStyle.Bold);
+            _lblUpstream.AutoSize = true;
+            _lblUpstream.Location = new Point(12, 36);
+            _lblUpstream.ForeColor = SystemColors.GrayText;
+            top.Controls.Add(_lblState);
+            top.Controls.Add(_lblUpstream);
+
+            _logBox.Multiline = true;
+            _logBox.ReadOnly = true;
+            _logBox.ScrollBars = ScrollBars.Vertical;
+            _logBox.WordWrap = false;
+            _logBox.Dock = DockStyle.Fill;
+            _logBox.BackColor = Color.White;
+            _logBox.Font = new Font("Consolas", 9F);
+
+            var bottom = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Bottom,
+                Height = 52,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Padding = new Padding(10, 8, 10, 4)
+            };
+
+            _btnToggle.Text = "启动代理";
+            _btnToggle.Size = new Size(96, 32);
+            _btnToggle.Margin = new Padding(0, 0, 8, 0);
+            _btnToggle.Click += BtnToggleClick;
+
+            _btnHosts.Text = "打开 hosts";
+            _btnHosts.Size = new Size(96, 32);
+            _btnHosts.Margin = new Padding(0, 0, 8, 0);
+            _btnHosts.Click += delegate
+            {
+                try { System.Diagnostics.Process.Start("notepad.exe", HostsManager.HostsPath); } catch { }
+            };
+
+            _chkStartup.Text = "开机启动";
+            _chkStartup.AutoSize = true;
+            _chkStartup.Margin = new Padding(4, 9, 0, 0);
+            _chkStartup.Checked = StartupManager.IsEnabled(StartupValueName);
+            _chkStartup.Visible = !fromCfip;
+            _chkStartup.Click += BtnStartupClick;
+
+            _lblSpeed.AutoSize = true;
+            _lblSpeed.Margin = new Padding(18, 11, 0, 0);
+            _lblSpeed.Text = "速度 0 B/s   连接 0   累计 0 B";
+
+            bottom.Controls.Add(_btnToggle);
+            bottom.Controls.Add(_btnHosts);
+            bottom.Controls.Add(_chkStartup);
+            bottom.Controls.Add(_lblSpeed);
+
+            Controls.Add(_logBox);
+            Controls.Add(bottom);
+            Controls.Add(top);
+
+            if (!fromCfip)
+            {
+                var menu = new ContextMenuStrip();
+                menu.Items.Add("显示主界面", null, delegate { ShowFromTray(); });
+                menu.Items.Add("启动代理", null, delegate { ShowFromTray(); StartProxy(); });
+                menu.Items.Add("停止代理", null, delegate { StopProxy(); });
+                menu.Items.Add("打开 hosts", null, delegate
+                {
+                    try { System.Diagnostics.Process.Start("notepad.exe", HostsManager.HostsPath); } catch { }
+                });
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add("退出", null, delegate { _reallyExit = true; Close(); });
+                _tray.Icon = AppIcon.Load();
+                _tray.Text = "GitHub 代理";
+                _tray.ContextMenuStrip = menu;
+                _tray.DoubleClick += delegate { ShowFromTray(); };
+                _tray.Visible = true;
+            }
+
+            _tick.Interval = 1000;
+            _tick.Tick += delegate { DrainLog(); };
+            _tick.Start();
+
+            Load += delegate
+            {
+                CenterToScreen();
+                RefreshState();
+                DrainLog();
+                if (_cfg.Bool("githubWebProxy", false)) StartProxy();
+            };
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_fromCfip && !_reallyExit)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            try { GitHubWebProxy.Stop(_cfg, _log); } catch { }
+            _tray.Visible = false;
+            base.OnFormClosing(e);
+        }
+
+        private void ShowFromTray()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        private void RefreshState()
+        {
+            bool on = GitHubWebProxy.IsRunning;
+            _btnToggle.Text = on ? "停止代理" : "启动代理";
+            _lblState.Text = on ? "状态: 运行中" : "状态: 已停止";
+            _lblState.ForeColor = on ? Color.FromArgb(20, 130, 60) : Color.FromArgb(192, 57, 43);
+            _lblUpstream.Text = "监听 127.0.0.1:" + _cfg.Int("githubWebProxyPort", 443) +
+                                "  →  " + _cfg.Str("githubWebProxyUpstream", "https://gh.ifeng369.top") +
+                                "    （hosts 指向本机，退出会自动移除）";
+        }
+
+        private void StartProxy()
+        {
+            if (_busy || GitHubWebProxy.IsRunning) { RefreshState(); return; }
+            _busy = true;
+            _btnToggle.Enabled = false;
+            _lblState.Text = "状态: 正在启动…";
+            _lblState.ForeColor = SystemColors.ControlText;
+            Task.Factory.StartNew(delegate
+            {
+                bool ok = false;
+                string err = null;
+                try { ok = GitHubWebProxy.Start(_cfg, _log); }
+                catch (Exception ex) { err = ex.Message; }
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        _busy = false;
+                        _btnToggle.Enabled = true;
+                        if (!ok)
+                        {
+                            _log.Write("[gh-proxy] 启动失败" + (err == null ? "" : ": " + err));
+                            _lblState.Text = "状态: 启动失败" + (err == null ? "" : "（" + err + "）");
+                            _lblState.ForeColor = Color.FromArgb(192, 57, 43);
+                        }
+                        RefreshState();
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void StopProxy()
+        {
+            if (_busy) return;
+            try { GitHubWebProxy.Stop(_cfg, _log); }
+            catch (Exception ex) { _log.Write("[gh-proxy] 停止失败: " + ex.Message); }
+            RefreshState();
+        }
+
+        private void BtnToggleClick(object sender, EventArgs e)
+        {
+            if (GitHubWebProxy.IsRunning) StopProxy(); else StartProxy();
+        }
+
+        private void BtnStartupClick(object sender, EventArgs e)
+        {
+            try
+            {
+                StartupManager.Set(StartupValueName, _chkStartup.Checked);
+                _chkStartup.Checked = StartupManager.IsEnabled(StartupValueName);
+                _log.Write("[startup] 开机启动" + (_chkStartup.Checked ? "已开启" : "已关闭"));
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "设置失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                _chkStartup.Checked = StartupManager.IsEnabled(StartupValueName);
+            }
+        }
+
+        private void DrainLog()
+        {
+            try
+            {
+                var lines = GitHubWebProxy.DrainLog(300);
+                if (lines.Length > 0)
+                {
+                    var sb = new StringBuilder();
+                    foreach (var ln in lines) sb.AppendLine(ln);
+                    _logBox.AppendText(sb.ToString());
+                    if (_logBox.TextLength > 200000)
+                        _logBox.Text = _logBox.Text.Substring(_logBox.TextLength - 160000);
+                    _logBox.SelectionStart = _logBox.TextLength;
+                    _logBox.ScrollToCaret();
+                }
+                long total = GitHubWebProxy.TotalBytes;
+                double secs = (DateTime.Now - _lastAt).TotalSeconds;
+                if (secs >= 0.9)
+                {
+                    double bps = (total - _lastBytes) / secs;
+                    _lastBytes = total;
+                    _lastAt = DateTime.Now;
+                    _lblSpeed.Text = "速度 " + FormatSize((long)bps) + "/s   连接 " + GitHubWebProxy.Active +
+                                     "   累计 " + FormatSize(total);
+                }
+                if (GitHubWebProxy.IsRunning != (string.CompareOrdinal(_btnToggle.Text, "停止代理") == 0))
+                    RefreshState();
+            }
+            catch { }
+        }
+
+        private static string FormatSize(long bytes)
+        {
+            if (bytes >= 1073741824L) return (bytes / 1073741824.0).ToString("0.00") + " GB";
+            if (bytes >= 1048576L) return (bytes / 1048576.0).ToString("0.00") + " MB";
+            if (bytes >= 1024L) return (bytes / 1024.0).ToString("0.0") + " KB";
+            return bytes + " B";
+        }
+    }
+}

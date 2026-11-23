@@ -30,5 +30,5 @@ function Build-App($outName, $sources, $main, $icon) {
 # main app
 Build-App 'cfip-client.exe' @((Join-Path $root 'cfip-client.cs')) 'CfipClient.Program'
 
-# standalone GitHub hosts app (shares the same sources)
-Build-App 'gh-hosts.exe' @((Join-Path $root 'cfip-client.cs'), (Join-Path $root 'gh-hosts.cs')) 'CfipClient.GhProgram' 'gh.ico'
+# standalone GitHub proxy app (shares the same sources)
+Build-App 'gh-proxy.exe' @((Join-Path $root 'cfip-client.cs'), (Join-Path $root 'gh-proxy.cs')) 'CfipClient.GhProxyProgram' 'gh.ico'
