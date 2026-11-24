@@ -2107,18 +2107,18 @@ namespace CfipClient
             Font = new Font("Microsoft YaHei UI", 9f);
             Icon = AppIcon.Load();
 
-            var top = new Panel { Dock = DockStyle.Top, Height = 116, Padding = new Padding(12, 8, 12, 8) };
+            var top = new Panel { Dock = DockStyle.Top, Height = 134, Padding = new Padding(12, 8, 12, 8) };
             _lblState.Text = "状态: 待运行";
             _lblState.Font = new Font(Font.FontFamily, 10f, FontStyle.Bold);
             _lblState.AutoSize = true;
-            _lblState.Location = new Point(12, 8);
+            _lblState.Location = new Point(12, 22);
             _lblNext.AutoSize = true;
-            _lblNext.Location = new Point(12, 44);
+            _lblNext.Location = new Point(12, 58);
             _lblIp.AutoSize = true;
-            _lblIp.Location = new Point(12, 80);
+            _lblIp.Location = new Point(12, 94);
             _lblInfo.AutoSize = true;
             _lblInfo.ForeColor = Color.DimGray;
-            _lblInfo.Location = new Point(320, 44);
+            _lblInfo.Location = new Point(320, 58);
             top.Controls.Add(_lblState);
             top.Controls.Add(_lblNext);
             top.Controls.Add(_lblIp);
@@ -2140,7 +2140,7 @@ namespace CfipClient
                 AutoSize = true,
                 WrapContents = false,
                 FlowDirection = FlowDirection.LeftToRight,
-                Padding = new Padding(0, 8, 0, 0)
+                Padding = new Padding(0, 8, 12, 0)
             };
 
             _btnRun.Text = "检测并发布";
