@@ -530,7 +530,7 @@ namespace CfipClient
 
         private static async Task<string> FetchText(string url, Logger log)
         {
-            using (var http = HttpClientFactory.Create(null))
+            using (var http = HttpClientFactory.CreateNoProxy(null))
             {
                 Exception last = null;
                 for (int attempt = 1; attempt <= 3; attempt++)
@@ -556,10 +556,29 @@ namespace CfipClient
 
     internal static class HttpClientFactory
     {
+        // 系统代理（含 PAC）不参与，强制直连
+        public static HttpClient CreateNoProxy(string token)
+        {
+            return Create(token, true);
+        }
+
+        private static HttpClientHandler NoProxyHandler()
+        {
+            var handler = new HttpClientHandler();
+            handler.UseProxy = false;
+            handler.AllowAutoRedirect = true;
+            return handler;
+        }
+
         public static HttpClient Create(string token)
         {
+            return Create(token, false);
+        }
+
+        public static HttpClient Create(string token, bool noProxy)
+        {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
-            var h = new HttpClient();
+            var h = noProxy ? new HttpClient(NoProxyHandler()) : new HttpClient();
             h.Timeout = TimeSpan.FromSeconds(30);
             h.DefaultRequestHeaders.UserAgent.ParseAdd("cfip-client/1.0");
             h.DefaultRequestHeaders.Add("Accept", "application/vnd.github+json");
@@ -1060,7 +1079,7 @@ namespace CfipClient
             // 避免 worker 自身 5xx（如部分别名根路径返回 530）被误判成 IP 故障。
             try
             {
-                using (var http = HttpClientFactory.Create(null))
+                using (var http = HttpClientFactory.CreateNoProxy(null))
                 {
                     http.Timeout = TimeSpan.FromSeconds(10);
                     var resp = http.GetAsync("https://" + domain + "/cdn-cgi/trace").GetAwaiter().GetResult();
@@ -3514,7 +3533,7 @@ namespace CfipClient
 
                     // 7. 验证
                     var verified = false;
-                    using (var probe = new HttpClient())
+                    using (var probe = HttpClientFactory.CreateNoProxy(null))
                     {
                         probe.Timeout = TimeSpan.FromSeconds(20);
                         for (int i = 0; i < 3 && !verified; i++)
