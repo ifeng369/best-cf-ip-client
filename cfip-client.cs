@@ -167,15 +167,15 @@ namespace CfipClient
             d["speedTestEnabled"] = "true";
             d["speedTestPath"] = "https://raw.githubusercontent.com/torvalds/linux/master/kernel/sched/core.c";
             d["speedCapBytes"] = "262144";
-            d["speedBitsLimit"] = "2000000";
+            d["speedBitsLimit"] = "1000000";
             d["speedTop"] = "0";
-                d["speedTestAsync"] = "true";
-            d["speedConcurrency"] = "4";
+            d["speedTestAsync"] = "true";
+            d["speedConcurrency"] = "8";
+            d["speedTimeLimitMs"] = "4000";
             d["round2Top"] = "50";
             d["repoOwner"] = "";
             d["repoName"] = "";
             d["repoBranch"] = "main";
-            d["repoPath"] = "best-cf-ip.txt";
             d["commitMessage"] = "chore: update best-cf-ip.txt [skip ci]";
             d["tokenDpapi"] = "";
             d["hostsEnabled"] = "true";
@@ -279,6 +279,8 @@ namespace CfipClient
         public bool HostsChanged;
         public string HostsIp = "";
         public List<ProbeResult> Top = new List<ProbeResult>();
+        public List<ProbeResult> Round1Top = new List<ProbeResult>();
+        public bool WantPublish;
     }
 
     internal static class Pipeline
@@ -328,6 +330,7 @@ namespace CfipClient
                 
                 if (top1.Count == 0) throw new Exception("第一轮没有任何可用 IP");
 
+                var round1All = top1;
                 int r2top = cfg.Int("round2Top", 50);
                 if (r2top > 0 && top1.Count > r2top) top1 = top1.Take(r2top).ToList();
 
@@ -348,26 +351,31 @@ namespace CfipClient
                 if (good.Count < minPass) throw new Exception("达标 IP 只有 " + good.Count + " 个（阈值 " + minPass + "），本轮作废，不覆盖远端");
 
                 var chosen = good.ToList();
-                if (skipSpeed && cfg.Bool("speedTestEnabled", true) && good.Count > 0)
+                r.Round1Top = round1All;
+                r.WantPublish = publish;
+                if (cfg.Bool("speedTestEnabled", true) && round1All.Count > 0)
                 {
-                    log.Write("测速：交给界面后台执行（" + good.Count + " 个，完成后按速度倒序刷新列表）");
-                }
-                else if (cfg.Bool("speedTestEnabled", true) && good.Count > 0)
-                {
-                    int st = cfg.Int("speedTop", 0);
-                    log.Write("测速 " + (st <= 0 || st > good.Count ? good.Count : st) + " 个（并发 " + cfg.Int("speedConcurrency", 4) + "，每个 " + (cfg.Int("speedCapBytes", 262144) / 1024) + " KB）…");
-                    await SpeedAll(cfg, good, log, onEach).ConfigureAwait(false);
-                    var sp = good.Where(x => x.SpeedKbps > 0).ToList();
-                    log.Write("测速完成 " + sp.Count + "/" + good.Count + " 个" + (sp.Count > 0 ? "，最快 " + sp.Max(x => x.SpeedKbps).ToString("0") + " KB/s" : ""));
-                    log.Write("[time] 测速用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s");
-
-                    if (sp.Count > 0)
+                    if (skipSpeed)
                     {
-                        var measured = good.Where(x => x.SpeedKbps > 0).ToList();
-                        var rest = good.Where(x => x.SpeedKbps <= 0).ToList();
-                        measured.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
-                        rest.Sort((a, b) => a.Score.CompareTo(b.Score));
-                        chosen = measured.Concat(rest).ToList();
+                        log.Write("测速：交给界面后台执行（" + round1All.Count + " 个，完成后按速度倒序刷新列表并提交）");
+                    }
+                    else
+                    {
+                        log.Write("测速 " + round1All.Count + " 个（并发 " + cfg.Int("speedConcurrency", 8) + "，每个 " + (cfg.Int("speedCapBytes", 262144) / 1024) + " KB）…");
+                        await SpeedAll(cfg, round1All, log, onEach).ConfigureAwait(false);
+                        var sp = round1All.Where(x => x.SpeedKbps > 0).ToList();
+                        log.Write("测速完成 " + sp.Count + "/" + round1All.Count + " 个" + (sp.Count > 0 ? "，最快 " + SpeedText(sp.Max(x => x.SpeedKbps)) + "/s" : ""));
+                        log.Write("[time] 测速用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s");
+                        MergeSpeeds(chosen, round1All);
+
+                        if (sp.Count > 0)
+                        {
+                            var measured = chosen.Where(x => x.SpeedKbps > 0).ToList();
+                            var rest = chosen.Where(x => x.SpeedKbps <= 0).ToList();
+                            measured.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
+                            rest.Sort((a, b) => a.Score.CompareTo(b.Score));
+                            chosen = measured.Concat(rest).ToList();
+                        }
                     }
                 }
                 r.Top = chosen;
@@ -379,8 +387,15 @@ namespace CfipClient
 
                 if (publish)
                 {
-                    r.PublishState = await GitHub.Publish(cfg, r.Text, log);
-                    if (r.PublishState == "pushed") r.Published = 1;
+                    if (skipSpeed && cfg.Bool("speedTestEnabled", true))
+                    {
+                        r.PublishState = "wait-speed";
+                        log.Write("发布：等后台测速完成后提交两个文件");
+                    }
+                    else
+                    {
+                        r.PublishState = await PublishBoth(cfg, round1All, chosen, r, log).ConfigureAwait(false);
+                    }
                 }
                 else
                 {
@@ -459,9 +474,53 @@ namespace CfipClient
             for (int i = 0; i < list.Count; i++)
             {
                 sb.Append(list[i].Cand.Addr).Append('#').Append(list[i].Cand.Country).Append('-').Append(batch)
-                  .Append('-').Append((i + 1).ToString("0000")).Append(list[i].Cand.Rest).Append('\n');
+                  .Append('-').Append((i + 1).ToString("0000")).Append(list[i].Cand.Rest);
+                if (list[i].SpeedKbps > 0) sb.Append(' ').Append(SpeedText(list[i].SpeedKbps));
+                sb.Append('\n');
             }
             return sb.ToString();
+        }
+
+        // 速度文本：>=1024 KB/s 写成 1.2M，否则 850K
+        public static string SpeedText(double kbps)
+        {
+            if (kbps >= 1024.0) return (kbps / 1024.0).ToString("0.0") + "M";
+            return kbps.ToString("0") + "K";
+        }
+
+
+        // 把第一轮测到的速度按 IP 合并到第二批 ProbeResult（第二轮是不同对象）
+        public static void MergeSpeeds(List<ProbeResult> target, List<ProbeResult> source)
+        {
+            if (target == null || source == null) return;
+            var map = new Dictionary<string, ProbeResult>(StringComparer.OrdinalIgnoreCase);
+            foreach (var s in source)
+            {
+                string key = s.Cand.Ip + ":" + s.Cand.Port;
+                if (!map.ContainsKey(key)) map[key] = s;
+            }
+            foreach (var t in target)
+            {
+                ProbeResult s;
+                if (map.TryGetValue(t.Cand.Ip + ":" + t.Cand.Port, out s))
+                {
+                    t.SpeedKbps = s.SpeedKbps;
+                    t.SpeedErr = s.SpeedErr;
+                }
+            }
+        }
+        // 提交两个文件：第一轮通过 → best-cf-ip.txt；第二轮通过 → best-cf-ip-github.txt
+        public static async Task<string> PublishBoth(Config cfg, List<ProbeResult> r1pass, List<ProbeResult> r2pass, RunResult r, Logger log)
+        {
+            var when = DateTime.Now;
+            int pushed = 0;
+            string s1 = await GitHub.PublishFile(cfg, "best-cf-ip.txt", Compose(r1pass, when), log).ConfigureAwait(false);
+            if (s1 == "pushed") pushed++;
+            string s2 = await GitHub.PublishFile(cfg, "best-cf-ip-github.txt", Compose(r2pass, when), log).ConfigureAwait(false);
+            if (s2 == "pushed") pushed++;
+            if (r != null) r.Published = pushed;
+            if (pushed > 0) return "pushed";
+            return "unchanged";
         }
 
         public static string DataOnly(string text)
@@ -539,7 +598,7 @@ namespace CfipClient
         internal static async Task SpeedAll(Config cfg, List<ProbeResult> list, Logger log, Action<ProbeResult> onEach)
         {
             int top = cfg.Int("speedTop", 0);
-            int conc = Math.Max(1, cfg.Int("speedConcurrency", 4));
+            int conc = Math.Max(1, cfg.Int("speedConcurrency", 8));
             var targets = (top <= 0 || top > list.Count) ? list : list.Take(top).ToList();
             for (int i = 0; i < targets.Count; i += conc)
             {
@@ -615,7 +674,8 @@ namespace CfipClient
                         var buf = new byte[16384];
                         long total = 0;
                         double firstAt = 0, lastAt = 0;
-                        long bitsLimit = (long)Math.Max(500000, cfg.Int("speedBitsLimit", 2000000));
+                        long bitsLimit = (long)Math.Max(300000, cfg.Int("speedBitsLimit", 1000000));
+                        int timeLimit = Math.Max(1000, cfg.Int("speedTimeLimitMs", 4000));
                         while (total < cap)
                         {
                             int n;
@@ -626,7 +686,7 @@ namespace CfipClient
                             total += n;
                             lastAt = sw.Elapsed.TotalMilliseconds;
                             if (total * 8 >= bitsLimit) break;
-                            if (lastAt > 8000) break;
+                            if (lastAt > timeLimit) break;
                         }
 
                         if (total < 16384) throw new Exception("样本过小 " + total + "B");
@@ -809,12 +869,17 @@ namespace CfipClient
     {
         public static async Task<string> Publish(Config cfg, string text, Logger log)
         {
+            return await PublishFile(cfg, "best-cf-ip.txt", text, log).ConfigureAwait(false);
+        }
+
+        // 发布单个文件；返回 pushed / unchanged
+        public static async Task<string> PublishFile(Config cfg, string path, string text, Logger log)
+        {
             var token = cfg.Token;
             if (token.Length == 0) throw new Exception("没有配置 GitHub token，无法发布");
             var owner = cfg.Str("repoOwner", "");
             var repo = cfg.Str("repoName", "best-cf-ip");
             var branch = cfg.Str("repoBranch", "main");
-            var path = cfg.Str("repoPath", "best-cf-ip.txt");
             var url = "https://api.github.com/repos/" + owner + "/" + repo + "/contents/" + Uri.EscapeDataString(path);
 
             using (var http = HttpClientFactory.Create(token))
@@ -2295,6 +2360,50 @@ namespace CfipClient
             return url.Length > 0 && string.Equals(Current(), url, StringComparison.OrdinalIgnoreCase);
         }
 
+        // 读取当前 ProxyEnable（0=未启用固定代理）
+        public static int ProxyEnableValue()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath, false))
+                {
+                    if (k == null) return -1;
+                    object v = k.GetValue("ProxyEnable");
+                    if (v == null) return 0;
+                    return Convert.ToInt32(v);
+                }
+            }
+            catch { return -1; }
+        }
+
+        // 系统代理是否被别的程序改掉了（AutoConfigURL 不是我们的 PAC，或固定代理被打开）
+        public static bool Hijacked(int pacPort)
+        {
+            string expected = "http://127.0.0.1:" + pacPort + "/proxy.pac";
+            string cur = Current();
+            bool pacOk = string.Equals(cur, expected, StringComparison.OrdinalIgnoreCase);
+            bool enableOff = ProxyEnableValue() == 0;
+            return !(pacOk && enableOff);
+        }
+
+        // 被抢占后重新指向我们的 PAC
+        public static void Ensure(Config cfg, Logger log)
+        {
+            try
+            {
+                int port = cfg.Int("githubProxyPort", 8080);
+                if (!Hijacked(port)) return;
+                string before = Current();
+                int pe = ProxyEnableValue();
+                if (Enable(port, log))
+                {
+                    log.Write("[webproxy] 系统代理被其它程序修改（AutoConfigURL=\"" + before + "\" ProxyEnable=" + pe +
+                              "），已重新指向 PAC http://127.0.0.1:" + port + "/proxy.pac");
+                }
+            }
+            catch (Exception ex) { log.Write("[webproxy] 恢复系统代理失败: " + ex.Message); }
+        }
+
         public static bool Enable(int pacPort, Logger log)
         {
             try
@@ -2486,6 +2595,7 @@ namespace CfipClient
         private readonly NotifyIcon _tray = new NotifyIcon();
         private DateTime _nextRun = DateTime.MinValue;
         private bool _busy;
+        private int _sysProxyTick;
         private bool _reallyExit;
         private int _speedGen;
         private Font _boldFont;
@@ -2880,6 +2990,11 @@ namespace CfipClient
             UpdateNextLabel();
             PumpProxyLog();
             UpdateProxyStat();
+            if (GitHubWebProxy.IsRunning && _cfg.Bool("githubWebProxySystemProxy", true))
+            {
+                _sysProxyTick++;
+                if (_sysProxyTick % 10 == 0) SystemProxy.Ensure(_cfg, _log);
+            }
             if (!_busy && DateTime.Now >= _nextRun) RunCycle(true);
         }
 
@@ -3216,11 +3331,11 @@ namespace CfipClient
             if (!_cfg.Bool("speedTestEnabled", true)) return;
 
             int gen = ++_speedGen;
-            var list = r.Top.ToList();
+            var list = (r.Round1Top != null && r.Round1Top.Count > 0 ? r.Round1Top : r.Top).ToList();
             int total = list.Count;
             int done = 0;
 
-            _log.Write("[speed] 后台测速 " + total + " 个（并发 " + _cfg.Int("speedConcurrency", 4) +
+            _log.Write("[speed] 后台测速 " + total + " 个（并发 " + _cfg.Int("speedConcurrency", 8) +
                        "，每个 " + (_cfg.Int("speedCapBytes", 262144) / 1024) + " KB）…");
             _lblState.Text = "状态: 测速中 0/" + total;
             _lblState.ForeColor = SystemColors.ControlText;
@@ -3250,22 +3365,45 @@ namespace CfipClient
                 }
                 catch (Exception ex) { _log.Write("[warn] 后台测速异常: " + ex.Message); }
 
+                var measuredAll = list.Where(x => x.SpeedKbps > 0).ToList();
+                var restAll = list.Where(x => x.SpeedKbps <= 0).ToList();
+                measuredAll.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
+                restAll.Sort((a, b) => a.Score.CompareTo(b.Score));
+                var sortedAll = measuredAll.Concat(restAll).ToList();
+
+                Pipeline.MergeSpeeds(r.Top, list);
+                var m2 = r.Top.Where(x => x.SpeedKbps > 0).ToList();
+                var r2 = r.Top.Where(x => x.SpeedKbps <= 0).ToList();
+                m2.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
+                r2.Sort((a, b) => a.Score.CompareTo(b.Score));
+                var sortedTop = m2.Concat(r2).ToList();
+
+                if (r.WantPublish && CanPublish())
+                {
+                    try
+                    {
+                        var st = Pipeline.PublishBoth(_cfg, sortedAll, sortedTop, r, _log).GetAwaiter().GetResult();
+                        r.PublishState = st;
+                        _log.Write("[publish] " + st);
+                    }
+                    catch (Exception pex) { r.PublishState = "failed"; _log.Write("[warn] 发布失败: " + pex.Message); }
+                }
+                else if (r.WantPublish)
+                {
+                    r.PublishState = "skipped";
+                    _log.Write("[publish] 未配置 PAT 或仓库，跳过提交");
+                }
+
                 BeginInvoke((MethodInvoker)delegate
                 {
                     if (gen != _speedGen) return;
-                    var measured = list.Where(x => x.SpeedKbps > 0).ToList();
-                    var rest = list.Where(x => x.SpeedKbps <= 0).ToList();
-                    measured.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
-                    rest.Sort((a, b) => a.Score.CompareTo(b.Score));
-                    var sorted = measured.Concat(rest).ToList();
-                    r.Top = sorted;
-
+                    r.Top = sortedTop;
                     try
                     {
                         _busy = true;
                         _grid.Rows.Clear();
                         int idx = 1;
-                        foreach (var pr in sorted)
+                        foreach (var pr in sortedTop)
                         {
                             _grid.Rows.Add(idx++, pr.Cand.Ip, pr.Cand.Country,
                                 pr.ConnectMs.ToString("0"), pr.TlsMs.ToString("0"), pr.TtfbMs.ToString("0"),
@@ -3278,11 +3416,11 @@ namespace CfipClient
                     catch { }
                     finally { _busy = false; }
 
-                    _lblState.Text = "状态: 就绪（测速完成 " + measured.Count + "/" + total + "，已按速度排序）";
+                    _lblState.Text = "状态: 检测完成（测速 " + measuredAll.Count + "/" + total + "，已按速度排序）";
                     _lblState.ForeColor = Color.FromArgb(20, 130, 60);
                     try { StateStore.Save(r); } catch { }
-                    _log.Write("[speed] 后台测速完成 " + measured.Count + "/" + total +
-                               (measured.Count > 0 ? "，最快 " + measured[0].SpeedKbps.ToString("0") + " KB/s" : ""));
+                    _log.Write("[speed] 后台测速完成 " + measuredAll.Count + "/" + total +
+                               (measuredAll.Count > 0 ? "，最快 " + Pipeline.SpeedText(measuredAll[0].SpeedKbps) + "/s" : ""));
                 });
             });
         }
@@ -3417,7 +3555,7 @@ namespace CfipClient
                                       && cfg.Str("repoName", "").Trim().Length > 0;
                     bool doPublish = !dry && canPublish;
                     if (!dry && !canPublish) Console.WriteLine("[config] 未配置 PAT 或发布仓库，只检测 IP，不同步数据");
-                    var r = Pipeline.Run(cfg, log, doPublish, !dry && !noHosts, null, cfg.Bool("speedTestAsync", true)).GetAwaiter().GetResult();
+                    var r = Pipeline.Run(cfg, log, doPublish, !dry && !noHosts, null, false).GetAwaiter().GetResult();
                     if (!dry) { try { StateStore.Save(r); } catch { } }
                     Console.WriteLine("");
                     Console.WriteLine("[result] success=" + r.Success + " candidates=" + r.Candidates + " r1=" + r.Round1Pass +
@@ -4489,7 +4627,6 @@ namespace CfipClient
         private TextBox _txtToken;
         private TextBox _txtRepo;
         private TextBox _txtBranch;
-        private TextBox _txtPath;
         public bool ProxyChanged { get; private set; }
 
         public SettingsForm(Config cfg, Logger log)
@@ -4531,7 +4668,6 @@ namespace CfipClient
             _txtRepo = AddRow(table, "发布仓库", RepoText(), null, 1, false);
             AddSpan(table, "格式：owner/name，例如 example/best-cf-ip");
             _txtBranch = AddRow(table, "分支", _cfg.Str("repoBranch", "main"), null, 1, false);
-            _txtPath = AddRow(table, "文件", _cfg.Str("repoPath", "best-cf-ip.txt"), null, 1, false);
             _txtToken = AddRow(table, "PAT", "", null, 1, true, "留空不修改", true);
             _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false, "每行一个");
             _txtSource.Margin = new Padding(0, 10, 0, 0);
@@ -4849,8 +4985,6 @@ namespace CfipClient
                 }
                 var branch = _txtBranch.Text.Trim();
                 if (branch.Length > 0) _cfg.Set("repoBranch", branch);
-                var path = _txtPath.Text.Trim();
-                if (path.Length > 0) _cfg.Set("repoPath", path);
 
                 foreach (var kv in _edits)
                 {

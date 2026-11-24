@@ -40,7 +40,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 
 - 抓取多个源（jsDelivr → gh.ifeng369.top → raw 依次回退），取第一个可用的候选列表
 - 两轮探测：第一轮 TCP 握手 → TLS 握手（严格校验证书）→ `GET /cdn-cgi/trace`；第二轮用 GitHub 真实响应校验（默认 `GET /https://api.github.com/rate_limit`，必须 200 且返回 rate_limit JSON），403/错误页的边缘 IP 直接剔除
-- 生成 `best-cf-ip.txt`（格式与上游脚本一致）推送到 `ifeng369/best-cf-ip`，内容不变则跳过提交
+- 生成两个文件并提交到仓库：`best-cf-ip.txt`（第一轮通过的全部 IP）与 `best-cf-ip-github.txt`（第二轮通过、GitHub 真响应校验过的 IP）；格式 `104.17.156.65:443#US-112409-0001 🇺🇸 1.2M`，末段是下载速度（`1.2M` = MB/s，不足 1M 写 `850K`），没测到速度就不写；两文件都不变时跳过提交
 - 把最优 IP 写进 hosts 的 `# >>> best-cf-ip client managed` 块，写前备份、改后刷新 DNS，IP 抖动时沿用仍可用且分数接近的旧 IP
 
 定时完全由程序内的计时器负责（不用计划任务）。启动不自动跑，之后每 `intervalMinutes` 分钟一轮；手动点按钮会重算下次时间。关窗口收进托盘；托盘菜单可显示界面、立即检测、打开日志、退出。
@@ -122,12 +122,12 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `probeSamples` | 1 | 第二轮每个 IP 采样次数（TLS 取最小值、TTFB 取中位数，成功过半才算通过） |
 | `adaptiveConcurrency` | false | 并发自适应：失败率高于 25% 自动降并发，低于 5% 再逐步加回 |
 | `speedTestEnabled` / `speedTestPath` | true / raw.githubusercontent.com/torvalds/linux/master/kernel/sched/core.c | 吞吐测速开关与下载样本地址（经 Worker 代理下载） |
-| `speedCapBytes` / `speedTop` / `speedConcurrency` | 262144 / 0 / 4 | 每个 IP 最多下载字节、测速 IP 个数（0 = 全部）、测速并发 |
-| `speedBitsLimit` | 2000000 | 每个 IP 最多下载的比特数（约 250 KB），达到即停，让慢 IP 不拖时间 |
+| `speedCapBytes` / `speedTop` / `speedConcurrency` | 262144 / 0 / 8 | 每个 IP 最多下载字节、测速 IP 个数（0 = 全部）、测速并发 |
+| `speedBitsLimit` / `speedTimeLimitMs` | 1000000 / 4000 | 每个 IP 最多下载比特（≈125 KB）与最多耗时，达到即停 |
 | `speedTestAsync` | true | 测速在界面后台执行：列表先按分数出结果，每个 IP 测完即填「速度」，全部完成后按速度倒序重排 |
 | `intervalMinutes` | 60 | 定时检测间隔 |
 | `runOnStart` | false | 启动是否立刻跑一轮 |
-| `repoOwner` / `repoName` / `repoPath` | ifeng369 / best-cf-ip / best-cf-ip.txt | 发布目标 |
+| `repoOwner` / `repoName` | ifeng369 / best-cf-ip | 发布目标仓库（文件固定两个，见下） |
 | `tokenDpapi` | — | GitHub PAT，程序内 DPAPI 加密保存 |
 | `hostsEnabled` | true | 是否写 Cloudflare hosts 块 |
 | `hostsDomains` | … | 写入 Cloudflare 块的域名列表 |
