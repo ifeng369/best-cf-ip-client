@@ -145,7 +145,7 @@ namespace CfipClient
             d["commitMessage"] = "chore: update best-cf-ip.txt [skip ci]";
             d["tokenDpapi"] = "";
             d["hostsEnabled"] = "true";
-            d["hostsDomains"] = "gh.ifeng369.top|docker.ifeng369.top|quay.ifeng369.top|gcr.ifeng369.top|ghcr.ifeng369.top|k8s.ifeng369.top|k8s-gcr.ifeng369.top|nvcr.ifeng369.top|cloudsmith.ifeng369.top|v2.ifeng369.top|best-cf-ip.ifeng369.top|abc.ifeng369.cc.cd|dash.cloudflare.com|www.cloudflare.com|developers.cloudflare.com";
+            d["hostsDomains"] = "gh.ifeng369.top|docker.ifeng369.top|v2.ifeng369.top|best-cf-ip.ifeng369.top|dash.cloudflare.com|www.cloudflare.com|developers.cloudflare.com";
             d["hostsVerify"] = "true";
             d["intervalMinutes"] = "60";
             d["runOnStart"] = "false";
