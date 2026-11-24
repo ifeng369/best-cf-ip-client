@@ -122,7 +122,9 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `probeSamples` | 1 | 第二轮每个 IP 采样次数（TLS 取最小值、TTFB 取中位数，成功过半才算通过） |
 | `adaptiveConcurrency` | false | 并发自适应：失败率高于 25% 自动降并发，低于 5% 再逐步加回 |
 | `speedTestEnabled` / `speedTestPath` | true / raw.githubusercontent.com/torvalds/linux/master/kernel/sched/core.c | 吞吐测速开关与下载样本地址（经 Worker 代理下载） |
-| `speedCapBytes` / `speedTop` / `speedConcurrency` | 262144 / 30 / 4 | 每个 IP 最多下载字节、测速 IP 个数、测速并发 |
+| `speedCapBytes` / `speedTop` / `speedConcurrency` | 262144 / 0 / 4 | 每个 IP 最多下载字节、测速 IP 个数（0 = 全部）、测速并发 |
+| `speedBitsLimit` | 2000000 | 每个 IP 最多下载的比特数（约 250 KB），达到即停，让慢 IP 不拖时间 |
+| `speedTestAsync` | true | 测速在界面后台执行：列表先按分数出结果，每个 IP 测完即填「速度」，全部完成后按速度倒序重排 |
 | `intervalMinutes` | 60 | 定时检测间隔 |
 | `runOnStart` | false | 启动是否立刻跑一轮 |
 | `repoOwner` / `repoName` / `repoPath` | ifeng369 / best-cf-ip / best-cf-ip.txt | 发布目标 |
