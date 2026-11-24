@@ -2090,6 +2090,7 @@ namespace CfipClient
         private DateTime _nextRun = DateTime.MinValue;
         private bool _busy;
         private bool _reallyExit;
+        private Font _boldFont;
 
         public MainForm(Config cfg, Logger log)
         {
@@ -2106,18 +2107,18 @@ namespace CfipClient
             Font = new Font("Microsoft YaHei UI", 9f);
             Icon = AppIcon.Load();
 
-            var top = new Panel { Dock = DockStyle.Top, Height = 96, Padding = new Padding(12, 10, 12, 6) };
+            var top = new Panel { Dock = DockStyle.Top, Height = 116, Padding = new Padding(12, 8, 12, 8) };
             _lblState.Text = "状态: 待运行";
             _lblState.Font = new Font(Font.FontFamily, 10f, FontStyle.Bold);
             _lblState.AutoSize = true;
-            _lblState.Location = new Point(12, 10);
+            _lblState.Location = new Point(12, 8);
             _lblNext.AutoSize = true;
-            _lblNext.Location = new Point(12, 34);
+            _lblNext.Location = new Point(12, 44);
             _lblIp.AutoSize = true;
-            _lblIp.Location = new Point(12, 56);
+            _lblIp.Location = new Point(12, 80);
             _lblInfo.AutoSize = true;
             _lblInfo.ForeColor = Color.DimGray;
-            _lblInfo.Location = new Point(320, 34);
+            _lblInfo.Location = new Point(320, 44);
             top.Controls.Add(_lblState);
             top.Controls.Add(_lblNext);
             top.Controls.Add(_lblIp);
@@ -2646,11 +2647,14 @@ namespace CfipClient
             {
                 var ips = HostsManager.ReadManagedIps(_cfg);
                 var green = Color.FromArgb(20, 130, 60);
+                if (_boldFont == null) _boldFont = new Font(_grid.Font, FontStyle.Bold);
                 foreach (DataGridViewRow row in _grid.Rows)
                 {
                     var ip = row.Cells[1].Value as string;
                     bool hit = ip != null && ip.Length > 0 && ips.Contains(ip);
                     row.DefaultCellStyle.ForeColor = hit ? green : SystemColors.ControlText;
+                    row.DefaultCellStyle.Font = hit ? _boldFont : null;
+                    row.DefaultCellStyle.SelectionForeColor = hit ? Color.White : SystemColors.HighlightText;
                 }
             }
             catch { }
