@@ -3508,7 +3508,7 @@ namespace CfipClient
                 host.Controls.Add(bar);
                 bar.BringToFront();
 
-                int sbw = SystemInformation.VerticalScrollBarWidth;
+                int sbwBase = SystemInformation.VerticalScrollBarWidth;
                 Action refresh = delegate
                 {
                     try
@@ -3523,7 +3523,8 @@ namespace CfipClient
                 };
                 EventHandler relayout = delegate
                 {
-                    inner.SetBounds(0, 0, host.ClientSize.Width + sbw, host.ClientSize.Height);
+                    int hideW = Math.Max(sbwBase, (int)Math.Round(17.0 * host.DeviceDpi / 96.0)) + 6;
+                    inner.SetBounds(0, 0, host.ClientSize.Width + hideW, host.ClientSize.Height);
                     int bw = Math.Max(BarWidth, (int)Math.Round(BarWidth * host.DeviceDpi / 96.0));
                     int pad = Math.Max(2, (int)Math.Round(3 * host.DeviceDpi / 96.0));
                     bar.SetBounds(Math.Max(0, host.ClientSize.Width - bw), pad, bw,
@@ -3595,20 +3596,9 @@ namespace CfipClient
                 int y = ThumbTop(pos, page, total, thumb);
                 var fill = (_hot || _drag) ? Color.FromArgb(139, 145, 153) : Color.FromArgb(188, 194, 202);
                 int w = Math.Max(4, Width - 4);
-                int x = 2;
-                int r = Math.Min(w, thumb) / 2;
                 using (var b = new SolidBrush(fill))
                 {
-                    if (thumb > w)
-                    {
-                        e.Graphics.FillRectangle(b, new Rectangle(x, y + r, w, thumb - r * 2));
-                        e.Graphics.FillEllipse(b, new Rectangle(x, y, w, r * 2));
-                        e.Graphics.FillEllipse(b, new Rectangle(x, y + thumb - r * 2, w, r * 2));
-                    }
-                    else
-                    {
-                        e.Graphics.FillEllipse(b, new Rectangle(x, y, w, thumb));
-                    }
+                    e.Graphics.FillRectangle(b, new Rectangle(2, y, w, thumb));
                 }
             }
 
