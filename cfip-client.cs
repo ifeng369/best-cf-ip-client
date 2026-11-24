@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -515,6 +516,7 @@ namespace CfipClient
                         var path = res.Round >= 2
                             ? cfg.Str("githubCheckPath", "/https://api.github.com/rate_limit")
                             : cfg.Str("probePath", "/cdn-cgi/trace");
+                        if (path.Length == 0 || path[0] != '/') path = "/" + path;
                         var req = "GET " + path + " HTTP/1.1\r\nHost: " + host +
                                   "\r\nUser-Agent: cfip-client/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
                         var reqBytes = Encoding.ASCII.GetBytes(req);
@@ -2313,7 +2315,7 @@ namespace CfipClient
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96F, 96F);
             Width = 1240;
-            Height = 800;
+            Height = 940;
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -2337,7 +2339,7 @@ namespace CfipClient
             top.Controls.Add(_lblIp);
             top.Controls.Add(_lblInfo);
 
-            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 320, Padding = new Padding(12, 6, 12, 10) };
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 420, Padding = new Padding(12, 6, 12, 10) };
 
             var barWrap = new Panel { Dock = DockStyle.Top, Height = 46 };
             var bars = new FlowLayoutPanel
@@ -2394,7 +2396,7 @@ namespace CfipClient
             bars.Controls.Add(_chkProxy);
 
             _txtLog.Multiline = true;
-            _txtLog.ScrollBars = ScrollBars.Vertical;
+                        _txtLog.ScrollBars = ScrollBars.Vertical;
             _txtLog.ReadOnly = true;
             _txtLog.Dock = DockStyle.Fill;
             _txtLog.BackColor = Color.FromArgb(250, 250, 250);
@@ -2402,6 +2404,7 @@ namespace CfipClient
             _txtLog.BorderStyle = BorderStyle.FixedSingle;
 
             bottom.Controls.Add(_txtLog);
+            SlimScroll.Attach(_txtLog);
             var pxFont = new Font("Consolas", 9f);
             _lblPxSpeed.AutoSize = true;
             _lblPxSpeed.Font = pxFont;
@@ -2425,6 +2428,7 @@ namespace CfipClient
             barWrap.Controls.Add(bars);
             bottom.Controls.Add(barWrap);
             barWrap.Height = Math.Max(46, bars.PreferredSize.Height + 8);
+            bars.SizeChanged += delegate { barWrap.Height = Math.Max(46, bars.PreferredSize.Height + 8); };
 
             _grid.Dock = DockStyle.Fill;
             _grid.ReadOnly = true;
@@ -2462,11 +2466,12 @@ namespace CfipClient
             _grid.Columns["idx"].MinimumWidth = 76;
             _grid.Columns["idx"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             _grid.Columns["idx"].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
-            _grid.ScrollBars = ScrollBars.Vertical;
+                        _grid.ScrollBars = ScrollBars.Vertical;
             _grid.CellDoubleClick += GridCellDoubleClick;
             _gridTip.SetToolTip(_grid, "双击任意一行：把该 IP 写入 hosts");
 
             Controls.Add(_grid);
+            SlimScroll.Attach(_grid);
             Controls.Add(top);
             Controls.Add(bottom);
             MarkHostsRows();
@@ -2877,8 +2882,15 @@ namespace CfipClient
                 _lblState.ForeColor = ok ? Color.FromArgb(20, 130, 60) : Color.Firebrick;
                 _log.Write("=== 已载入上次运行记录（" + (when ?? "") + "）" + (ok ? "" : "：" + (errStr ?? "")) + " ===");
                 MarkHostsRows();
+                ScrollGridTop();
             }
             catch (Exception ex) { _log.Write("[warn] 载入运行记录失败: " + ex.Message); }
+        }
+
+        private void ScrollGridTop()
+        {
+            try { if (_grid.Rows.Count > 0) _grid.FirstDisplayedScrollingRowIndex = 0; }
+            catch { }
         }
 
         private void MarkHostsRows()
@@ -2981,6 +2993,7 @@ namespace CfipClient
             UpdateNextLabel();
             SaveState(r);
             MarkHostsRows();
+            ScrollGridTop();
 
             if (!Visible)
             {
@@ -3230,22 +3243,20 @@ namespace CfipClient
             var lblSys = new Label { Text = "系统生成（只读）", AutoSize = true, Location = new Point(16, 12) };
             _txtSys.Multiline = true;
             _txtSys.ReadOnly = true;
-            _txtSys.ScrollBars = ScrollBars.Vertical;
+                        _txtSys.ScrollBars = ScrollBars.Vertical;
             _txtSys.Font = new Font("Consolas", 9f);
             _txtSys.BackColor = SystemColors.Window;
             _txtSys.Location = new Point(16, 36);
             _txtSys.Size = new Size(748, 210);
-            VScrollHider.Hide(_txtSys);
 
             var lblCustom = new Label { Text = "自定义 hosts（一行一个：IP 域名，保存时自动整理格式）", AutoSize = true, Location = new Point(16, 256) };
             _txtCustom.Multiline = true;
-            _txtCustom.ScrollBars = ScrollBars.Vertical;
+                        _txtCustom.ScrollBars = ScrollBars.Vertical;
             _txtCustom.AcceptsReturn = true;
             _txtCustom.WordWrap = false;
             _txtCustom.Font = new Font("Consolas", 9f);
             _txtCustom.Location = new Point(16, 280);
             _txtCustom.Size = new Size(748, 300);
-            VScrollHider.Hide(_txtCustom);
 
             var foot = new FlowLayoutPanel
             {
@@ -3259,8 +3270,10 @@ namespace CfipClient
             foot.Controls.Add(btnOpen);
             Controls.Add(lblSys);
             Controls.Add(_txtSys);
+            SlimScroll.Attach(_txtSys);
             Controls.Add(lblCustom);
             Controls.Add(_txtCustom);
+            SlimScroll.Attach(_txtCustom);
 
             var right = new FlowLayoutPanel
             {
@@ -3364,21 +3377,6 @@ namespace CfipClient
         }
     }
 
-    internal static class VScrollHider
-    {
-        [DllImport("user32.dll")]
-        private static extern bool ShowScrollBar(IntPtr hWnd, int wBar, bool bShow);
-
-        public static void Hide(TextBox tb)
-        {
-            if (tb == null) return;
-            tb.HandleCreated += delegate { if (tb.IsHandleCreated) ShowScrollBar(tb.Handle, 1, false); };
-            tb.TextChanged += delegate { if (tb.IsHandleCreated) ShowScrollBar(tb.Handle, 1, false); };
-            tb.SizeChanged += delegate { if (tb.IsHandleCreated) ShowScrollBar(tb.Handle, 1, false); };
-            if (tb.IsHandleCreated) ShowScrollBar(tb.Handle, 1, false);
-        }
-    }
-
     internal static class Ui
     {
         public static void Fit(Button b, int minWidth)
@@ -3396,6 +3394,259 @@ namespace CfipClient
             b.Text = text;
             Fit(b, minWidth);
             return b;
+        }
+    }
+
+    /// <summary>把控件内部的系统滚动条换成 Win10/11 的暗色细样式。</summary>
+    internal static class SlimScroll
+    {
+        public const int BarWidth = 10;
+        private const int SB_VERT = 1;
+        private const int SIF_ALL = 0x17;
+        private const uint WM_MOUSEWHEEL = 0x020A;
+        private const uint EM_GETFIRSTVISIBLELINE = 0xCE;
+        private const uint EM_LINESCROLL = 0xB6;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SCROLLINFO
+        {
+            public uint cbSize;
+            public uint fMask;
+            public int nMin;
+            public int nMax;
+            public uint nPage;
+            public int nPos;
+            public int nTrackPos;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetScrollInfo(IntPtr hWnd, int bar, ref SCROLLINFO si);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        private static SCROLLINFO Info(Control c)
+        {
+            var si = new SCROLLINFO();
+            si.cbSize = (uint)Marshal.SizeOf(typeof(SCROLLINFO));
+            si.fMask = SIF_ALL;
+            try { GetScrollInfo(c.Handle, SB_VERT, ref si); } catch { }
+            return si;
+        }
+
+        private static void Metrics(Control c, out int pos, out int page, out int total)
+        {
+            var grid = c as DataGridView;
+            if (grid != null)
+            {
+                total = Math.Max(1, grid.RowCount);
+                page = Math.Max(1, grid.DisplayedRowCount(false));
+                pos = Math.Max(0, grid.FirstDisplayedScrollingRowIndex);
+                if (pos < 0) pos = 0;
+                return;
+            }
+            var si = Info(c);
+            total = si.nMax - si.nMin + 1;
+            page = (int)si.nPage;
+            pos = si.nPos - si.nMin;
+        }
+
+        private static void SetRatio(Control c, double ratio)
+        {
+            int pos, page, total;
+            Metrics(c, out pos, out page, out total);
+            if (page <= 0 || total <= page) return;
+            int maxPos = Math.Max(1, total - page);
+            int target = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, ratio)) * maxPos);
+
+            var grid = c as DataGridView;
+            if (grid != null)
+            {
+                try { grid.FirstDisplayedScrollingRowIndex = target; } catch { }
+                return;
+            }
+
+            int first = (int)SendMessage(c.Handle, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero);
+            int delta = target - first;
+            if (delta != 0) SendMessage(c.Handle, EM_LINESCROLL, IntPtr.Zero, (IntPtr)delta);
+        }
+
+        public static void Attach(Control inner)
+        {
+            try
+            {
+                if (inner == null || inner.Parent == null) return;
+                var parent = inner.Parent;
+                var host = new Panel();
+                host.SuspendLayout();
+                host.Dock = inner.Dock;
+                host.Anchor = inner.Anchor;
+                host.Margin = inner.Margin;
+                host.BackColor = inner.BackColor;
+                host.Size = inner.Size;
+
+                int idx = parent.Controls.GetChildIndex(inner);
+                var tlp = parent as TableLayoutPanel;
+                int cellCol = 0, cellRow = 0;
+                if (tlp != null)
+                {
+                    cellCol = tlp.GetColumn(inner);
+                    cellRow = tlp.GetRow(inner);
+                    host.MinimumSize = new Size(80, Math.Max(40, inner.Height));
+                }
+                parent.Controls.Remove(inner);
+                parent.Controls.Add(host);
+                if (tlp != null) tlp.SetCellPosition(host, new TableLayoutPanelCellPosition(cellCol, cellRow));
+                else if (idx >= 0) parent.Controls.SetChildIndex(host, idx);
+
+                inner.Dock = DockStyle.None;
+                inner.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                inner.Margin = new Padding(0);
+                host.Controls.Add(inner);
+
+                var bar = new Bar(inner);
+                host.Controls.Add(bar);
+                bar.BringToFront();
+
+                int sbw = SystemInformation.VerticalScrollBarWidth;
+                EventHandler relayout = delegate
+                {
+                    inner.SetBounds(0, 0, host.ClientSize.Width + sbw, host.ClientSize.Height);
+                    int bw = Math.Max(BarWidth, (int)Math.Round(BarWidth * host.DeviceDpi / 96.0));
+                    bar.SetBounds(Math.Max(0, host.ClientSize.Width - bw), 0, bw, host.ClientSize.Height);
+                    bar.Invalidate();
+                };
+                host.Resize += delegate { relayout(null, EventArgs.Empty); };
+                inner.TextChanged += delegate { bar.Invalidate(); };
+                inner.Resize += delegate { bar.Invalidate(); };
+                inner.MouseWheel += delegate { bar.Invalidate(); };
+                var g = inner as DataGridView;
+                if (g != null) g.Scroll += delegate { bar.Invalidate(); };
+
+                var sync = new System.Windows.Forms.Timer();
+                sync.Interval = 300;
+                sync.Tick += delegate { if (host.IsHandleCreated) bar.Invalidate(); };
+                sync.Start();
+                host.Disposed += delegate { sync.Stop(); sync.Dispose(); };
+
+                relayout(null, EventArgs.Empty);
+                host.ResumeLayout();
+            }
+            catch { }
+        }
+
+        internal class Bar : Control
+        {
+            private readonly Control _inner;
+            private bool _drag;
+            private int _dragOffset;
+            private bool _hot;
+
+            public Bar(Control inner)
+            {
+                _inner = inner;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+                BackColor = Color.FromArgb(250, 250, 251);
+                Cursor = Cursors.Default;
+            }
+
+            private int ThumbHeight(int page, int total)
+            {
+                int h = ClientSize.Height;
+                if (total <= 0) return h;
+                int thumb = (int)Math.Round(h * (double)page / total);
+                if (thumb < 28) thumb = 28;
+                if (thumb > h) thumb = h;
+                return thumb;
+            }
+
+            private int ThumbTop(int pos, int page, int total, int thumb)
+            {
+                int h = ClientSize.Height;
+                int maxPos = Math.Max(1, total - page);
+                int y = (int)Math.Round((h - thumb) * (double)pos / maxPos);
+                if (y < 0) y = 0;
+                if (y + thumb > h) y = h - thumb;
+                return y;
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.Clear(BackColor);
+                int pos, page, total;
+                Metrics(_inner, out pos, out page, out total);
+                if (page <= 0 || total <= page) return;
+
+                int thumb = ThumbHeight(page, total);
+                int y = ThumbTop(pos, page, total, thumb);
+                var fill = (_hot || _drag) ? Color.FromArgb(139, 145, 153) : Color.FromArgb(188, 194, 202);
+                using (var b = new SolidBrush(fill))
+                    e.Graphics.FillRectangle(b, new Rectangle(2, y, Math.Max(4, Width - 4), thumb));
+            }
+
+            private static GraphicsPath Round(Rectangle r, int d)
+            {
+                var p = new GraphicsPath();
+                int dd = d * 2;
+                if (r.Width < dd) dd = Math.Max(0, r.Width);
+                if (r.Height < dd) dd = Math.Max(0, r.Height);
+                if (dd <= 0) { p.AddRectangle(r); return p; }
+                p.AddArc(r.X, r.Y, dd, dd, 180, 90);
+                p.AddArc(r.Right - dd, r.Y, dd, dd, 270, 90);
+                p.AddArc(r.Right - dd, r.Bottom - dd, dd, dd, 0, 90);
+                p.AddArc(r.X, r.Bottom - dd, dd, dd, 90, 90);
+                p.CloseFigure();
+                return p;
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                int pos, page, total;
+                Metrics(_inner, out pos, out page, out total);
+                if (page <= 0 || total <= page) return;
+                int thumb = ThumbHeight(page, total);
+                int y = ThumbTop(pos, page, total, thumb);
+                _drag = true;
+                if (e.Y >= y && e.Y <= y + thumb)
+                {
+                    _dragOffset = e.Y - y;
+                }
+                else
+                {
+                    _dragOffset = thumb / 2;
+                    SetRatio(_inner, (e.Y - _dragOffset) / (double)Math.Max(1, ClientSize.Height - thumb));
+                }
+                Invalidate();
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                if (!_hot) { _hot = true; Invalidate(); }
+                if (!_drag) { Cursor = Cursors.Hand; return; }
+                int pos, page, total;
+                Metrics(_inner, out pos, out page, out total);
+                int thumb = ThumbHeight(page, total);
+                SetRatio(_inner, (e.Y - _dragOffset) / (double)Math.Max(1, ClientSize.Height - thumb));
+                Invalidate();
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                _drag = false;
+                Invalidate();
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                _hot = false;
+                if (!_drag) Invalidate();
+            }
+
+            protected override void OnMouseWheel(MouseEventArgs e)
+            {
+                try { SendMessage(_inner.Handle, WM_MOUSEWHEEL, (IntPtr)(e.Delta << 16), IntPtr.Zero); } catch { }
+                Invalidate();
+            }
         }
     }
 
@@ -3981,7 +4232,8 @@ namespace CfipClient
             _txtSource.Margin = new Padding(0, 10, 0, 0);
             _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 3, false, "每行一个，CF上配置的域名");
             _txtHosts.Margin = new Padding(0, 10, 0, 0);
-            AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
+            AddRow(table, "Cloudflare探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
+            AddRow(table, "GitHub校验路径", _cfg.Str("githubCheckPath", "/https://api.github.com/rate_limit"), "githubCheckPath", 1, false);
             AddInlineMixed(table,
                 new string[] { "检测并发", "复测并发", "定时（分钟）" },
                 new string[] { "concurrency", "round2Concurrency", "intervalMinutes" },
@@ -4113,11 +4365,11 @@ namespace CfipClient
                 tb.Multiline = true;
                 tb.ScrollBars = ScrollBars.Vertical;
                 tb.AcceptsReturn = true;
-                tb.Height = (int)Math.Round(tb.Font.Height * 1.45 * lines) + 10;
-                VScrollHider.Hide(tb);
-            }
+                                tb.Height = (int)Math.Round(tb.Font.Height * 1.45 * lines) + 10;
+                }
             if (password) tb.UseSystemPasswordChar = true;
             table.Controls.Add(tb, 1, row);
+            if (lines > 1) SlimScroll.Attach(tb);
             if (key != null) _edits.Add(new KeyValuePair<string, Control>(key, tb));
             return tb;
         }
