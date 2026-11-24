@@ -3247,7 +3247,7 @@ namespace CfipClient
                 lblHint.AutoSize = true;
                 lblHint.ForeColor = SystemColors.GrayText;
                 lblHint.MaximumSize = new Size(190, 0);
-                lblHint.Margin = new Padding(0);
+                lblHint.Margin = new Padding(0, Math.Max(2, lblHint.Font.Height / 2), 0, 0);
 
                 stack.Controls.Add(lblTop);
                 stack.Controls.Add(lblHint);
