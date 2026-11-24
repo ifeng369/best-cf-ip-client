@@ -3158,14 +3158,15 @@ namespace CfipClient
             AddSpan(table, "留空不修改");
             _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false, "每行一个");
             _txtSource.Margin = new Padding(0, 10, 0, 0);
-            _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 5, false, "每行一个，你在 Cloudflare 上配置的域名");
+            _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 3, false, "每行一个，你在 Cloudflare 上配置的域名");
             _txtHosts.Margin = new Padding(0, 10, 0, 0);
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
-            AddRow(table, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", 1, false);
-            AddRow(table, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", 1, false);
-            AddRow(table, "定时（分钟）", _cfg.Str("intervalMinutes", "60"), "intervalMinutes", 1, false);
-            AddCheck(table, "写 hosts", "hostsEnabled");
-            AddCheck(table, "校验 hosts", "hostsVerify");
+            AddInlineInputs(table,
+                new string[] { "检测并发", "复测并发", "定时（分钟）" },
+                new string[] { "concurrency", "round2Concurrency", "intervalMinutes" },
+                new string[] { _cfg.Str("concurrency", "32"), _cfg.Str("round2Concurrency", "32"), _cfg.Str("intervalMinutes", "60") },
+                new int[] { 84, 84, 84 });
+            AddInlineChecks(table, new string[] { "写 hosts", "校验 hosts" }, new string[] { "hostsEnabled", "hostsVerify" });
 
             panel.Controls.Add(table);
 
@@ -3315,6 +3316,71 @@ namespace CfipClient
             table.Controls.Add(chk, 1, row);
             _edits.Add(new KeyValuePair<string, Control>(key, chk));
             return chk;
+        }
+
+        private void AddInlineInputs(TableLayoutPanel table, string[] labels, string[] keys, string[] values, int[] widths)
+        {
+            int row = table.RowCount;
+            table.RowCount = row + 1;
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            var flow = new FlowLayoutPanel();
+            flow.FlowDirection = FlowDirection.LeftToRight;
+            flow.WrapContents = false;
+            flow.AutoSize = true;
+            flow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            flow.Anchor = AnchorStyles.Left;
+            flow.Margin = new Padding(0, 10, 0, 10);
+
+            for (int i = 0; i < labels.Length; i++)
+            {
+                var lb = new Label();
+                lb.Text = labels[i];
+                lb.AutoSize = true;
+                lb.Margin = new Padding(i == 0 ? 0 : 22, 8, 8, 0);
+
+                var tb = new TextBox();
+                tb.Text = values[i];
+                tb.Width = widths[i];
+                tb.Margin = new Padding(0, 5, 0, 0);
+
+                flow.Controls.Add(lb);
+                flow.Controls.Add(tb);
+                if (keys[i] != null) _edits.Add(new KeyValuePair<string, Control>(keys[i], tb));
+            }
+
+            table.Controls.Add(flow, 0, row);
+            table.SetColumnSpan(flow, 2);
+        }
+
+        private void AddInlineChecks(TableLayoutPanel table, string[] labels, string[] keys)
+        {
+            int row = table.RowCount;
+            table.RowCount = row + 1;
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            var flow = new FlowLayoutPanel();
+            flow.FlowDirection = FlowDirection.LeftToRight;
+            flow.WrapContents = false;
+            flow.AutoSize = true;
+            flow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            flow.Anchor = AnchorStyles.Left;
+            flow.Margin = new Padding(0, 8, 0, 12);
+
+            for (int i = 0; i < labels.Length; i++)
+            {
+                var chk = new CheckBox();
+                chk.Text = labels[i];
+                chk.AutoSize = true;
+                chk.Checked = _cfg.Bool(keys[i], false);
+                chk.Margin = new Padding(i == 0 ? 0 : 26, 4, 0, 0);
+
+                flow.Controls.Add(chk);
+                _edits.Add(new KeyValuePair<string, Control>(keys[i], chk));
+            }
+
+            table.Controls.Add(flow, 0, row);
+            table.SetColumnSpan(flow, 2);
         }
 
         private void SaveAll()
