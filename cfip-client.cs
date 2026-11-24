@@ -2126,7 +2126,7 @@ namespace CfipClient
 
             var bottom = new Panel { Dock = DockStyle.Bottom, Height = 320, Padding = new Padding(12, 6, 12, 10) };
 
-            var barWrap = new Panel { Dock = DockStyle.Top, Height = 44 };
+            var barWrap = new Panel { Dock = DockStyle.Top, Height = 46 };
             var bars = new FlowLayoutPanel
             {
                 Dock = DockStyle.Left,
@@ -2211,6 +2211,7 @@ namespace CfipClient
             barWrap.Controls.Add(barRight);
             barWrap.Controls.Add(bars);
             bottom.Controls.Add(barWrap);
+            barWrap.Height = Math.Max(46, bars.PreferredSize.Height + 8);
 
             _grid.Dock = DockStyle.Fill;
             _grid.ReadOnly = true;
