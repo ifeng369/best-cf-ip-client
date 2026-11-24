@@ -145,7 +145,7 @@ namespace CfipClient
             d["commitMessage"] = "chore: update best-cf-ip.txt [skip ci]";
             d["tokenDpapi"] = "";
             d["hostsEnabled"] = "true";
-            d["hostsDomains"] = "gh.ifeng369.top|docker.ifeng369.top|v2.ifeng369.top|best-cf-ip.ifeng369.top|dash.cloudflare.com|www.cloudflare.com|developers.cloudflare.com";
+            d["hostsDomains"] = "gh.ifeng369.top|docker.ifeng369.top|v2.ifeng369.top|best-cf-ip.ifeng369.top";
             d["hostsVerify"] = "true";
             d["intervalMinutes"] = "60";
             d["runOnStart"] = "false";
@@ -648,9 +648,23 @@ namespace CfipClient
             get { return Path.Combine(Environment.SystemDirectory, @"drivers\etc\hosts"); }
         }
 
+        // 内置的 Cloudflare 官网域名：始终写入 hosts，不在配置界面暴露
+        public const string BuiltinDomains = "dash.cloudflare.com|www.cloudflare.com|developers.cloudflare.com";
+
         private static string[] Domains(Config cfg)
         {
-            return cfg.List("hostsDomains", "").Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var all = new List<string>();
+            foreach (var d in cfg.List("hostsDomains", ""))
+            {
+                var s = (d ?? "").Trim();
+                if (s.Length > 0) all.Add(s);
+            }
+            foreach (var d in BuiltinDomains.Split('|'))
+            {
+                var s = d.Trim();
+                if (s.Length > 0) all.Add(s);
+            }
+            return all.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         }
 
         public static string ReadManagedIp(Config cfg)
@@ -3102,6 +3116,7 @@ namespace CfipClient
         private readonly Logger _log;
         private readonly List<KeyValuePair<string, Control>> _edits = new List<KeyValuePair<string, Control>>();
         private TextBox _txtSource;
+        private TextBox _txtHosts;
         private TextBox _txtToken;
         private TextBox _txtRepo;
         private TextBox _txtBranch;
@@ -3141,6 +3156,7 @@ namespace CfipClient
             _txtPath = AddRow(table, "文件", _cfg.Str("repoPath", "best-cf-ip.txt"), null, 1, false);
             _txtToken = AddRow(table, "PAT（留空不修改）", "", null, 1, true);
             _txtSource = AddRow(table, "数据源（每行一个）", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false);
+            _txtHosts = AddRow(table, "加速域名（每行一个，你在 Cloudflare 上配置的域名）", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 5, false);
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
             AddRow(table, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", 1, false);
             AddRow(table, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", 1, false);
@@ -3297,6 +3313,14 @@ namespace CfipClient
                     if (s.Length > 0) src.Add(s);
                 }
                 if (src.Count > 0) _cfg.Set("sourceUrls", string.Join("|", src.ToArray()));
+
+                var hd = new List<string>();
+                foreach (var line in _txtHosts.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var s = line.Trim();
+                    if (s.Length > 0 && !hd.Contains(s)) hd.Add(s);
+                }
+                _cfg.Set("hostsDomains", string.Join("|", hd.ToArray()));
 
                 var token = _txtToken.Text.Trim();
                 if (token.Length > 0) _cfg.Token = token;
