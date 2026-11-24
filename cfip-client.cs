@@ -665,6 +665,22 @@ namespace CfipClient
             catch { return null; }
         }
 
+        public static HashSet<string> ReadManagedIps(Config cfg)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (!File.Exists(HostsPath)) return set;
+                var text = File.ReadAllText(HostsPath, Encoding.UTF8);
+                var m = Regex.Match(text, Regex.Escape(Begin) + @"[\s\S]*?" + Regex.Escape(End));
+                if (!m.Success) return set;
+                foreach (Match mm in Regex.Matches(m.Value, @"^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+\S+", RegexOptions.Multiline))
+                    set.Add(mm.Groups[1].Value);
+            }
+            catch { }
+            return set;
+        }
+
         public class ApplyResult
         {
             public bool Ok;
@@ -2225,10 +2241,15 @@ namespace CfipClient
                 col.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleLeft;
             }
             _grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
+            _grid.Columns["idx"].MinimumWidth = 76;
+            _grid.Columns["idx"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            _grid.Columns["idx"].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            _grid.ScrollBars = ScrollBars.Vertical;
 
             Controls.Add(_grid);
             Controls.Add(top);
             Controls.Add(bottom);
+            MarkHostsRows();
 
             _log.Line += delegate(string s)
             {
@@ -2614,8 +2635,25 @@ namespace CfipClient
                 _lblState.Text = "状态: 就绪（上次 " + (when ?? "") + (ok ? " 正常" : " 失败") + "）";
                 _lblState.ForeColor = ok ? Color.FromArgb(20, 130, 60) : Color.Firebrick;
                 _log.Write("=== 已载入上次运行记录（" + (when ?? "") + "）" + (ok ? "" : "：" + (errStr ?? "")) + " ===");
+                MarkHostsRows();
             }
             catch (Exception ex) { _log.Write("[warn] 载入运行记录失败: " + ex.Message); }
+        }
+
+        private void MarkHostsRows()
+        {
+            try
+            {
+                var ips = HostsManager.ReadManagedIps(_cfg);
+                var green = Color.FromArgb(20, 130, 60);
+                foreach (DataGridViewRow row in _grid.Rows)
+                {
+                    var ip = row.Cells[1].Value as string;
+                    bool hit = ip != null && ip.Length > 0 && ips.Contains(ip);
+                    row.DefaultCellStyle.ForeColor = hit ? green : SystemColors.ControlText;
+                }
+            }
+            catch { }
         }
 
         private void ApplyResult(RunResult r)
@@ -2638,6 +2676,7 @@ namespace CfipClient
                             " / 发布 " + (r.PublishState.Length > 0 ? r.PublishState : "-");
             UpdateNextLabel();
             SaveState(r);
+            MarkHostsRows();
 
             if (!Visible)
             {
