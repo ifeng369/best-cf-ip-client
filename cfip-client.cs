@@ -2434,6 +2434,13 @@ namespace CfipClient
                 LoadState();
                 ScheduleNext();
                 RefreshPublishButton();
+                if (_cfg.Str("cfWizardDone", "") != "true" && _cfg.Str("probeHost", "").Trim().Length == 0)
+                {
+                    using (var wiz = new WizardForm(_cfg, _log))
+                    {
+                        if (wiz.ShowDialog(this) == DialogResult.OK) RefreshPublishButton();
+                    }
+                }
                 if (_cfg.Bool("githubWebProxy", false)) StartProxy(false);
                 if (_cfg.Bool("startMinimized", false))
                 {
@@ -2914,6 +2921,12 @@ namespace CfipClient
                 var dr = CfDeploy.Run(cfg, log, arg("-account"), arg("-token"), arg("-domain"), worker, emit);
                 emit("[deploy] ok=" + dr.Ok + (dr.Ok ? " upstream=" + dr.Upstream : " error=" + dr.Error));
                 return dr.Ok ? 0 : 2;
+            }
+
+            if (args.Any(a => string.Equals(a, "--wizard", StringComparison.OrdinalIgnoreCase)))
+            {
+                Application.Run(new WizardForm(cfg, log));
+                return 0;
             }
 
             if (once || dry)
@@ -3466,6 +3479,236 @@ namespace CfipClient
         }
     }
 
+    internal class WizardForm : Form
+    {
+        private readonly Config _cfg;
+        private readonly Logger _log;
+        private readonly TextBox _txtDomain = new TextBox();
+        private readonly TextBox _txtAccount = new TextBox();
+        private readonly TextBox _txtToken = new TextBox();
+        private readonly TextBox _txtRepo = new TextBox();
+        private readonly TextBox _txtPat = new TextBox();
+        private readonly ListBox _steps = new ListBox();
+        private readonly Button _btnGo = new Button();
+        private readonly Label _lblState = new Label();
+        private bool _busy;
+
+        public WizardForm(Config cfg, Logger log)
+        {
+            _cfg = cfg;
+            _log = log;
+
+            Text = "部署向导";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            ClientSize = new Size(620, 640);
+            Icon = AppIcon.Load();
+
+            _txtToken.UseSystemPasswordChar = true;
+            _txtPat.UseSystemPasswordChar = true;
+
+            var body = new Panel();
+            body.Dock = DockStyle.Fill;
+            body.Padding = new Padding(16, 12, 16, 0);
+            Controls.Add(body);
+
+            int y = 0;
+            AddField(body, ref y, "CF域名", _txtDomain, "例如 example.com，会部署 gh.<域名> 作为代理出口", false);
+            AddField(body, ref y, "账号 ID", _txtAccount, "控制台右侧可复制，留空则自动获取", false);
+            AddField(body, ref y, "API Token", _txtToken, "My Profile → API Tokens 新建（Workers Scripts:Edit、Zone:Read、DNS:Edit）", false);
+            AddField(body, ref y, "GitHub 仓库", _txtRepo, "可选：owner/name（留空则只做 IP 优选）", false);
+            AddField(body, ref y, "PAT", _txtPat, "可选：上传 IP 列表用的 GitHub Token", false);
+
+            var lblLog = new Label();
+            lblLog.Text = "部署进度";
+            lblLog.AutoSize = true;
+            lblLog.Location = new Point(16, y + 6);
+            body.Controls.Add(lblLog);
+
+            _steps.Location = new Point(16, y + 28);
+            _steps.Size = new Size(ClientSize.Width - 48, 96);
+            _steps.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _steps.BorderStyle = BorderStyle.FixedSingle;
+            _steps.Font = new Font("Consolas", 9F);
+            _steps.IntegralHeight = false;
+            body.Controls.Add(_steps);
+
+            var bottom = new Panel();
+            bottom.Dock = DockStyle.Bottom;
+            bottom.Height = 56;
+            bottom.Padding = new Padding(16, 10, 16, 10);
+            Controls.Add(bottom);
+
+            _lblState.AutoSize = true;
+            _lblState.Text = "填写域名和 API Token 后点「开始部署」";
+            _lblState.Location = new Point(16, 20);
+            bottom.Controls.Add(_lblState);
+
+            var btnSkip = Ui.Button("稍后配置", 96);
+            btnSkip.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnSkip.Location = new Point(bottom.Width - 210, 12);
+            btnSkip.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+            bottom.Controls.Add(btnSkip);
+
+            _btnGo.Text = "开始部署";
+            Ui.Fit(_btnGo, 110);
+            _btnGo.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnGo.Location = new Point(bottom.Width - 110, 12);
+            _btnGo.Click += BtnGoClick;
+            bottom.Controls.Add(_btnGo);
+
+            _txtDomain.Text = GuessDomain(cfg);
+            _txtAccount.Text = cfg.Str("cfAccountId", "");
+            _txtRepo.Text = RepoText(cfg);
+
+            body.Resize += delegate
+            {
+                _steps.Width = body.ClientSize.Width - 32;
+                _steps.Height = Math.Max(80, body.ClientSize.Height - _steps.Top - 10);
+            };
+        }
+
+        private static string GuessDomain(Config cfg)
+        {
+            var host = cfg.Str("probeHost", "").Trim();
+            var up = cfg.Str("githubWebProxyUpstream", "").Trim();
+            var src = "";
+            if (up.StartsWith("https://gh.", StringComparison.OrdinalIgnoreCase)) src = up.Substring("https://gh.".Length);
+            else if (host.Length > 0) src = host;
+            if (src.EndsWith("/")) src = src.Substring(0, src.Length - 1);
+            int slash = src.IndexOf('/');
+            if (slash > 0) src = src.Substring(0, slash);
+            if (src.StartsWith("gh.", StringComparison.OrdinalIgnoreCase)) src = src.Substring(3);
+            return src;
+        }
+
+        private static string RepoText(Config cfg)
+        {
+            var o = cfg.Str("repoOwner", "").Trim();
+            var n = cfg.Str("repoName", "").Trim();
+            if (o.Length == 0 || n.Length == 0) return "";
+            return o + "/" + n;
+        }
+
+        private void AddField(Panel body, ref int y, string label, TextBox box, string hint, bool password)
+        {
+            var lbl = new Label();
+            lbl.Text = label;
+            lbl.AutoSize = true;
+            lbl.Location = new Point(16, y + 14);
+            body.Controls.Add(lbl);
+
+            box.Location = new Point(120, y + 10);
+            box.Width = body.ClientSize.Width - 140;
+            box.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            body.Controls.Add(box);
+            y += 34;
+
+            var h = new Label();
+            h.Text = hint;
+            h.ForeColor = SystemColors.GrayText;
+            h.AutoSize = false;
+            h.Location = new Point(120, y + 12);
+            h.Size = new Size(body.ClientSize.Width - 140, 30);
+            h.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            body.Controls.Add(h);
+            y += 44;
+        }
+
+        private void Fail(string msg)
+        {
+            AppendStep("! " + msg);
+            _lblState.Text = msg;
+            _lblState.ForeColor = Color.FromArgb(192, 57, 43);
+        }
+
+        private void AppendStep(string s)
+        {
+            _steps.Items.Add(s);
+            _steps.TopIndex = Math.Max(0, _steps.Items.Count - 1);
+        }
+
+        private void BtnGoClick(object sender, EventArgs e)
+        {
+            if (_busy) return;
+            var domain = _txtDomain.Text.Trim().TrimEnd('/');
+            var token = _txtToken.Text.Trim();
+            if (domain.Length == 0) { Fail("先填写 CF域名"); return; }
+            if (token.Length == 0) { Fail("先填写 API Token"); return; }
+
+            _busy = true;
+            _btnGo.Enabled = false;
+            _steps.Items.Clear();
+            _lblState.Text = "部署中，请稍候…";
+            _lblState.ForeColor = SystemColors.ControlText;
+
+            var account = _txtAccount.Text.Trim();
+            var repo = _txtRepo.Text.Trim();
+            var pat = _txtPat.Text.Trim();
+
+            Task.Factory.StartNew(delegate
+            {
+                CfDeploy.Result r;
+                try
+                {
+                    r = CfDeploy.Run(_cfg, _log, account, token, domain, CfDeploy.WorkerName(), delegate(string s)
+                    {
+                        BeginInvoke((Action)delegate { AppendStep("  " + s); });
+                    });
+                }
+                catch (Exception ex)
+                {
+                    r = new CfDeploy.Result();
+                    r.Error = ex.Message;
+                }
+
+                if (r.Ok)
+                {
+                    try
+                    {
+                        _cfg.Set("cfWizardDone", "true");
+                        _cfg.Set("githubWebProxy", "true");
+                        if (repo.Length > 0)
+                        {
+                            var parts = repo.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                            if (parts.Length >= 2) { _cfg.Set("repoOwner", parts[0]); _cfg.Set("repoName", parts[1]); }
+                        }
+                        if (pat.Length > 0) _cfg.Token = pat;
+                        _cfg.Save();
+                    }
+                    catch { }
+                }
+
+                BeginInvoke((Action)delegate
+                {
+                    _busy = false;
+                    _btnGo.Enabled = true;
+                    if (r.Ok)
+                    {
+                        _lblState.Text = "部署完成：" + r.Upstream;
+                        _lblState.ForeColor = Color.FromArgb(20, 130, 60);
+                        AppendStep("完成，配置已写入");
+                        MessageBox.Show(this, "部署完成。\n\nGitHub 代理： " + r.Upstream + "\n\n可以开始使用了。", "部署向导");
+                        DialogResult = DialogResult.OK;
+                        Close();
+                    }
+                    else
+                    {
+                        _lblState.Text = "部署失败";
+                        _lblState.ForeColor = Color.FromArgb(192, 57, 43);
+                        AppendStep("失败：" + r.Error);
+                        MessageBox.Show(this, r.Error, "部署失败");
+                    }
+                });
+            });
+        }
+    }
+
     internal class SettingsForm : Form
     {
         private readonly Config _cfg;
@@ -3543,6 +3786,17 @@ namespace CfipClient
                 }
             };
             left.Controls.Add(btnProxy);
+
+            var btnWizard = Ui.Button("部署向导…", 110);
+            btnWizard.Click += delegate
+            {
+                using (var wiz = new WizardForm(_cfg, _log))
+                {
+                    if (wiz.ShowDialog(this) != DialogResult.OK) return;
+                    try { _log.Write("[设置] 部署向导完成"); } catch { }
+                }
+            };
+            left.Controls.Add(btnWizard);
             bottom.Controls.Add(left);
 
             var right = new FlowLayoutPanel();
