@@ -2988,6 +2988,7 @@ namespace CfipClient
             _txtSys.BackColor = SystemColors.Window;
             _txtSys.Location = new Point(16, 36);
             _txtSys.Size = new Size(748, 210);
+            VScrollHider.Hide(_txtSys);
 
             var lblCustom = new Label { Text = "自定义 hosts（一行一个：IP 域名，保存时自动整理格式）", AutoSize = true, Location = new Point(16, 256) };
             _txtCustom.Multiline = true;
@@ -2997,6 +2998,7 @@ namespace CfipClient
             _txtCustom.Font = new Font("Consolas", 9f);
             _txtCustom.Location = new Point(16, 280);
             _txtCustom.Size = new Size(748, 300);
+            VScrollHider.Hide(_txtCustom);
 
             var foot = new FlowLayoutPanel
             {
@@ -3112,6 +3114,21 @@ namespace CfipClient
             _log.Write("[hosts] 自定义 hosts 已保存：" + lines.Count + " 行（" + res.Message + "）");
             DialogResult = DialogResult.OK;
             Close();
+        }
+    }
+
+    internal static class VScrollHider
+    {
+        [DllImport("user32.dll")]
+        private static extern bool ShowScrollBar(IntPtr hWnd, int wBar, bool bShow);
+
+        public static void Hide(TextBox tb)
+        {
+            if (tb == null) return;
+            tb.HandleCreated += delegate { if (tb.IsHandleCreated) ShowScrollBar(tb.Handle, 1, false); };
+            tb.TextChanged += delegate { if (tb.IsHandleCreated) ShowScrollBar(tb.Handle, 1, false); };
+            tb.SizeChanged += delegate { if (tb.IsHandleCreated) ShowScrollBar(tb.Handle, 1, false); };
+            if (tb.IsHandleCreated) ShowScrollBar(tb.Handle, 1, false);
         }
     }
 
@@ -3311,6 +3328,7 @@ namespace CfipClient
                 tb.ScrollBars = ScrollBars.Vertical;
                 tb.AcceptsReturn = true;
                 tb.Height = (int)Math.Round(tb.Font.Height * 1.45 * lines) + 10;
+                VScrollHider.Hide(tb);
             }
             if (password) tb.UseSystemPasswordChar = true;
             table.Controls.Add(tb, 1, row);
