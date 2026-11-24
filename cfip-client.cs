@@ -2739,7 +2739,6 @@ namespace CfipClient
             _btnRun.Enabled = false;
             _btnProbe.Enabled = false;
             _lblState.Text = "状态: 检测中…";
-            _grid.Rows.Clear();
 
             var onEach = new Action<ProbeResult>(delegate(ProbeResult pr)
             {
