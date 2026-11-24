@@ -64,6 +64,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 区域策略的资源范围：Include → Specific zone → 填你要部署的域名（如 `example.com`）；账号策略的资源范围：Include → 你的账号。
 
 **不需要**勾的：`Workers KV`、`R2`、`AI`、`Containers`、`Workers Tail`、`Observability`、`Account DNS Settings`，以及 Developer Platform 里的 `Workers` 组（Metadata / Content Read-only / Editor / Admin）。
+注意：Developer Platform 里 `Workers` 组（Metadata / Content Read-only / Editor / Admin）与 `Workers Scripts`（Read / Edit）是两组权限，只需要勾 `Workers Scripts → Edit`。
 
 
 在「区域」作用域里搜不到 `Zone` / `DNS` / `Workers Routes` 时，说明当前策略块的作用域是「账号」，点「+ 添加策略」把作用域切到「区域」就会出现。
