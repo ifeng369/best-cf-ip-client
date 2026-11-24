@@ -3203,17 +3203,12 @@ namespace CfipClient
             _txtHosts.Margin = new Padding(0, 10, 0, 0);
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
             AddInlineMixed(table,
-                new string[] { "检测并发", "复测并发" },
-                new string[] { "concurrency", "round2Concurrency" },
-                new string[] { _cfg.Str("concurrency", "32"), _cfg.Str("round2Concurrency", "32") },
-                new int[] { 84, 84 },
+                new string[] { "检测并发", "复测并发", "定时（分钟）" },
+                new string[] { "concurrency", "round2Concurrency", "intervalMinutes" },
+                new string[] { _cfg.Str("concurrency", "32"), _cfg.Str("round2Concurrency", "32"), _cfg.Str("intervalMinutes", "60") },
+                new int[] { 64, 64, 64 },
                 new string[] { "写 hosts", "校验 hosts" },
                 new string[] { "hostsEnabled", "hostsVerify" });
-            AddInlineInputs(table,
-                new string[] { "定时（分钟）" },
-                new string[] { "intervalMinutes" },
-                new string[] { _cfg.Str("intervalMinutes", "60") },
-                new int[] { 84 });
 
             panel.Controls.Add(table);
 
@@ -3428,7 +3423,7 @@ namespace CfipClient
                 var lb = new Label();
                 lb.Text = labels[i];
                 lb.AutoSize = true;
-                lb.Margin = new Padding(i == 0 ? 0 : 22, 8, 8, 0);
+                lb.Margin = new Padding(i == 0 ? 0 : 16, 8, 6, 0);
 
                 var tb = new TextBox();
                 tb.Text = values[i];
@@ -3446,7 +3441,7 @@ namespace CfipClient
                 chk.Text = checkLabels[i];
                 chk.AutoSize = true;
                 chk.Checked = _cfg.Bool(checkKeys[i], false);
-                chk.Margin = new Padding(i == 0 ? 26 : 20, 10, 0, 0);
+                chk.Margin = new Padding(i == 0 ? 18 : 16, 10, 0, 0);
 
                 flow.Controls.Add(chk);
                 _edits.Add(new KeyValuePair<string, Control>(checkKeys[i], chk));
