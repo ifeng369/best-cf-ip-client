@@ -3157,9 +3157,11 @@ namespace CfipClient
             _txtToken = AddRow(table, "PAT", "", null, 1, true);
             AddSpan(table, "留空不修改");
             _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false);
-            AddSpan(table, "每行一个");
+            _txtSource.Margin = new Padding(0, 10, 0, 0);
+            AddSpan(table, "每行一个", new Padding(0, 2, 0, 14));
             _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 5, false);
-            AddSpan(table, "每行一个，你在 Cloudflare 上配置的域名");
+            _txtHosts.Margin = new Padding(0, 10, 0, 0);
+            AddSpan(table, "每行一个，你在 Cloudflare 上配置的域名", new Padding(0, 2, 0, 14));
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
             AddRow(table, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", 1, false);
             AddRow(table, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", 1, false);
@@ -3248,6 +3250,11 @@ namespace CfipClient
 
         private void AddSpan(TableLayoutPanel table, string text)
         {
+            AddSpan(table, text, new Padding(0, 0, 0, 16));
+        }
+
+        private void AddSpan(TableLayoutPanel table, string text, Padding margin)
+        {
             if (text == null) return;
             int row = table.RowCount;
             table.RowCount = row + 1;
@@ -3257,7 +3264,7 @@ namespace CfipClient
             lbl.Text = text;
             lbl.AutoSize = true;
             lbl.ForeColor = SystemColors.GrayText;
-            lbl.Margin = new Padding(0, 0, 0, 16);
+            lbl.Margin = margin;
             table.Controls.Add(lbl, 0, row);
             table.SetColumnSpan(lbl, 2);
         }
