@@ -115,7 +115,7 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | --- | --- | --- |
 | `sourceUrls` | jsDelivr\|gh.ifeng369.top\|raw | CF IP 列表源，`|` 分隔依次回退 |
 | `probeHost` / `probePath` | best-cf-ip.ifeng369.top / /cdn-cgi/trace | 探测目标 |
-| `githubCheckPath` | /https://api.github.com/rate_limit | 第二轮 GitHub 校验路径（403 会被剔除） |
+| `githubCheckPath` | https://api.github.com/rate_limit | 第二轮 GitHub 校验路径（403 会被剔除） |
 | `concurrency` / `round2Concurrency` | 32 / 32 | 两轮并发 |
 | `minPass` | 15 | 最少通过数 |
 | `intervalMinutes` | 60 | 定时检测间隔 |

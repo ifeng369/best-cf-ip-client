@@ -154,7 +154,7 @@ namespace CfipClient
             d["sourceUrls"] = "https://cdn.jsdelivr.net/gh/LancelotRar/best-cf-ips@main/best-cf-ip-scanned-top200.txt|https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top200.txt";
             d["probeHost"] = "";
             d["probePath"] = "/cdn-cgi/trace";
-            d["githubCheckPath"] = "/https://api.github.com/rate_limit";
+            d["githubCheckPath"] = "https://api.github.com/rate_limit";
             d["concurrency"] = "32";
             d["connectTimeoutMs"] = "2000";
             d["httpTimeoutMs"] = "4000";
@@ -496,7 +496,7 @@ namespace CfipClient
 
                         var host = cfg.Str("probeHost", "");
                         var path = res.Round >= 2
-                            ? cfg.Str("githubCheckPath", "/https://api.github.com/rate_limit")
+                            ? cfg.Str("githubCheckPath", "https://api.github.com/rate_limit")
                             : cfg.Str("probePath", "/cdn-cgi/trace");
                         if (path.Length == 0 || path[0] != '/') path = "/" + path;
                         var req = "GET " + path + " HTTP/1.1\r\nHost: " + host +
@@ -4253,7 +4253,7 @@ namespace CfipClient
             _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 3, false, "每行一个，CF上配置的域名");
             _txtHosts.Margin = new Padding(0, 10, 0, 0);
             AddRow(table, "Cloudflare探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
-            AddRow(table, "GitHub校验路径", _cfg.Str("githubCheckPath", "/https://api.github.com/rate_limit"), "githubCheckPath", 1, false);
+            AddRow(table, "GitHub校验路径", _cfg.Str("githubCheckPath", "https://api.github.com/rate_limit"), "githubCheckPath", 1, false);
             AddInlineMixed(table,
                 new string[] { "检测并发", "复测并发", "定时（分钟）" },
                 new string[] { "concurrency", "round2Concurrency", "intervalMinutes" },
