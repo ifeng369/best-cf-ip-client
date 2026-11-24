@@ -3182,7 +3182,7 @@ namespace CfipClient
             _txtToken = AddRow(table, "PAT", "", null, 1, true, "留空不修改", true);
             _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false, "每行一个");
             _txtSource.Margin = new Padding(0, 10, 0, 0);
-            _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 3, false, "每行一个，你在 Cloudflare 上配置的域名");
+            _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 3, false, "每行一个，CF上配置的域名");
             _txtHosts.Margin = new Padding(0, 10, 0, 0);
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
             AddInlineInputs(table,
