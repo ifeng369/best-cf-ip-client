@@ -20,7 +20,8 @@ function Build-App($outName, $sources, $main, $icon) {
     $args = @(
         '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/utf8output',
         "/out:$out", "/win32manifest:$manifest", "/win32icon:$root\$icon",
-        "/resource:$root\$icon,app.ico"
+        "/resource:$root\$icon,app.ico",
+        "/resource:$root\worker.js,worker.js"
     ) + $refs + @("/main:$main") + $sources
     & $csc @args
     if ($LASTEXITCODE -ne 0) { throw "build failed: $outName (exit $LASTEXITCODE)" }

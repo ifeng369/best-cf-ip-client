@@ -122,6 +122,29 @@ namespace CfipClient
             }
         }
 
+        // CF API Token（用于一键部署 worker）同样 DPAPI 加密
+        public string CfToken
+        {
+            get
+            {
+                var enc = Str("cfTokenDpapi", "");
+                if (enc.Length == 0) return "";
+                try
+                {
+                    var raw = ProtectedData.Unprotect(Convert.FromBase64String(enc), null, DataProtectionScope.CurrentUser);
+                    return Encoding.UTF8.GetString(raw);
+                }
+                catch { return ""; }
+            }
+            set
+            {
+                if (value == null || value.Length == 0) { Set("cfTokenDpapi", ""); Save(); return; }
+                var enc = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(value), null, DataProtectionScope.CurrentUser));
+                Set("cfTokenDpapi", enc);
+                Save();
+            }
+        }
+
         public static Config CreateDefault(string path)
         {
             var cfg = new Config();
@@ -2869,6 +2892,30 @@ namespace CfipClient
             ThreadPool.SetMinThreads(Math.Max(minThreads, conc + 32), Math.Max(minIo, conc + 32));
             ServicePointManager.DefaultConnectionLimit = Math.Max(ServicePointManager.DefaultConnectionLimit, conc + 16);
 
+            if (args.Any(a => string.Equals(a, "--deploy", StringComparison.OrdinalIgnoreCase)))
+            {
+                AttachConsole(-1);
+                Func<string, string> arg = delegate(string name)
+                {
+                    for (int i = 0; i < args.Length - 1; i++)
+                        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
+                    return "";
+                };
+                var worker = arg("-worker");
+                if (worker.Length == 0) worker = CfDeploy.WorkerName();
+                var deployLog = Path.Combine(dir, "deploy.log");
+                try { File.Delete(deployLog); } catch { }
+                Action<string> emit = delegate(string s)
+                {
+                    try { Console.WriteLine(s); } catch { }
+                    try { File.AppendAllText(deployLog, s + "\r\n", Encoding.UTF8); } catch { }
+                };
+                emit("[deploy] account=" + arg("-account") + " domain=" + arg("-domain") + " worker=" + worker);
+                var dr = CfDeploy.Run(cfg, log, arg("-account"), arg("-token"), arg("-domain"), worker, emit);
+                emit("[deploy] ok=" + dr.Ok + (dr.Ok ? " upstream=" + dr.Upstream : " error=" + dr.Error));
+                return dr.Ok ? 0 : 2;
+            }
+
             if (once || dry)
             {
                 AttachConsole(-1);
@@ -3149,6 +3196,273 @@ namespace CfipClient
             b.Text = text;
             Fit(b, minWidth);
             return b;
+        }
+    }
+
+    /// <summary>Cloudflare Worker 一键部署：校验 Token → 查/建 zone → 上传 worker → 绑自定义域 → 验证 → 回填配置。</summary>
+    internal static class CfDeploy
+    {
+        private const string Api = "https://api.cloudflare.com/client/v4";
+
+        internal class Result
+        {
+            public bool Ok;
+            public string Error = "";
+            public string AccountId = "";
+            public string ZoneId = "";
+            public string Zone = "";
+            public string Host = "";
+            public string Upstream = "";
+            public List<string> Steps = new List<string>();
+        }
+
+        public static string WorkerName()
+        {
+            return "gh";
+        }
+
+        public static byte[] WorkerJs()
+        {
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                using (var st = asm.GetManifestResourceStream("worker.js"))
+                {
+                    if (st != null)
+                    {
+                        var buf = new byte[st.Length];
+                        int read = 0;
+                        while (read < buf.Length)
+                        {
+                            int n = st.Read(buf, read, buf.Length - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                        if (read > 0) return buf;
+                    }
+                }
+            }
+            catch { }
+            var p = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "worker.js");
+            return File.Exists(p) ? File.ReadAllBytes(p) : null;
+        }
+
+        private static HttpClient Client(string token)
+        {
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
+            var handler = new HttpClientHandler();
+            handler.UseProxy = false;
+            handler.AllowAutoRedirect = true;
+            var c = new HttpClient(handler);
+            c.Timeout = TimeSpan.FromSeconds(120);
+            c.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            c.DefaultRequestHeaders.UserAgent.ParseAdd("cfip-client/1.0");
+            c.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+            return c;
+        }
+
+        private static string Send(HttpClient c, HttpMethod method, string url, HttpContent body)
+        {
+            var req = new HttpRequestMessage(method, url);
+            if (body != null) req.Content = body;
+            using (var res = c.SendAsync(req).Result)
+            {
+                return res.Content.ReadAsStringAsync().Result;
+            }
+        }
+
+        private static bool IsOk(string json)
+        {
+            return Regex.IsMatch(json ?? "", "\"success\"\\s*:\\s*true");
+        }
+
+        private static string ErrOf(string json)
+        {
+            var m = Regex.Match(json ?? "", "\"message\"\\s*:\\s*\"(?<m>[^\"]*)\"");
+            var cd = Regex.Match(json ?? "", "\"code\"\\s*:\\s*(?<c>\\d+)");
+            var s = m.Success ? m.Groups["m"].Value : (json ?? "").Trim();
+            if (s.Length > 300) s = s.Substring(0, 300);
+            if (cd.Success) s = cd.Groups["c"].Value + " " + s;
+            return s;
+        }
+
+        private static string First(string json, string pattern)
+        {
+            var m = Regex.Match(json ?? "", pattern);
+            return m.Success ? m.Groups["v"].Value : null;
+        }
+
+        private static void Step(Result r, Logger log, Action<string> onStep, string text)
+        {
+            r.Steps.Add(text);
+            if (log != null) log.Write("[deploy] " + text);
+            if (onStep != null) onStep(text);
+        }
+
+        /// <summary>部署并回填配置。onStep 用于向导逐行回显（在后台线程调用）。</summary>
+        public static Result Run(Config cfg, Logger log, string accountId, string token, string zone, string worker, Action<string> onStep)
+        {
+            var r = new Result();
+            r.AccountId = (accountId ?? "").Trim();
+            r.Zone = (zone ?? "").Trim().Trim('.');
+            if (worker == null || worker.Trim().Length == 0) worker = WorkerName();
+            r.Host = "gh." + r.Zone;
+            r.Upstream = "https://" + r.Host;
+
+            if (r.Zone.Length == 0) { r.Error = "请填写你的域名，例如 example.com"; return r; }
+            if (token == null || token.Trim().Length == 0) { r.Error = "请填写 Cloudflare API Token"; return r; }
+
+            var js = WorkerJs();
+            if (js == null || js.Length == 0) { r.Error = "找不到 worker.js（应内嵌在程序里，或与 exe 放在同一目录）"; return r; }
+
+            try
+            {
+                using (var c = Client(token.Trim()))
+                {
+                    // 1. 校验 Token（OAuth token 不支持 verify，此时退回用 /accounts 校验）
+                    var json = Send(c, HttpMethod.Get, Api + "/user/tokens/verify", null);
+                    if (IsOk(json))
+                    {
+                        Step(r, log, onStep, "Token 有效");
+                    }
+                    else
+                    {
+                        var probe = Send(c, HttpMethod.Get, Api + "/accounts?per_page=1", null);
+                        if (!IsOk(probe))
+                        {
+                            r.Error = "Token 无效或权限不足（" + ErrOf(json) + "）。请在 Cloudflare 控制台 My Profile → API Tokens 新建 API Token，权限：Account → Workers Scripts:Edit、Account Settings:Read；Zone → Zone:Read、DNS:Edit、Workers Routes:Edit。wrangler 的 OAuth 凭据不具备这些读权限。";
+                            return r;
+                        }
+                        Step(r, log, onStep, "Token 有效（OAuth 凭据，已用 accounts 校验）");
+                        json = probe;
+                    }
+
+                    // 2. 账号
+                    if (r.AccountId.Length == 0)
+                    {
+                        json = Send(c, HttpMethod.Get, Api + "/accounts?per_page=1", null);
+                        r.AccountId = First(json, "\"id\"\\s*:\\s*\"(?<v>[a-f0-9]{32})\"");
+                        if (r.AccountId == null) { r.Error = "无法读取账号（Token 需含 Account Settings:Read）"; return r; }
+                    }
+                    Step(r, log, onStep, "账号 " + r.AccountId);
+
+                    // 3. zone
+                    json = Send(c, HttpMethod.Get, Api + "/zones?name=" + Uri.EscapeDataString(r.Zone), null);
+                    r.ZoneId = First(json, "\"id\"\\s*:\\s*\"(?<v>[a-f0-9]{32})\"");
+                    if (r.ZoneId == null)
+                    {
+                        var body = "{\"name\":\"" + r.Zone + "\",\"account\":{\"id\":\"" + r.AccountId + "\"},\"jump_start\":true,\"type\":\"full\"}";
+                        json = Send(c, HttpMethod.Post, Api + "/zones", new StringContent(body, Encoding.UTF8, "application/json"));
+                        r.ZoneId = First(json, "\"id\"\\s*:\\s*\"(?<v>[a-f0-9]{32})\"");
+                        if (r.ZoneId == null) { r.Error = "域名 " + r.Zone + " 不在该账号下，且创建失败：" + ErrOf(json); return r; }
+                        Step(r, log, onStep, "已创建 zone " + r.Zone);
+                    }
+                    else Step(r, log, onStep, "zone " + r.Zone + " 已存在");
+
+                    // 4. 等 zone 生效（NS 未改会一直 pending）
+                    var active = false;
+                    for (int i = 0; i < 60; i++)
+                    {
+                        json = Send(c, HttpMethod.Get, Api + "/zones/" + r.ZoneId, null);
+                        var status = First(json, "\"status\"\\s*:\\s*\"(?<v>[a-zA-Z]+)\"");
+                        if (status == "active") { active = true; break; }
+                        if (i == 0) Step(r, log, onStep, "等待 zone 生效（当前 " + status + "）");
+                        Thread.Sleep(5000);
+                    }
+                    if (!active)
+                    {
+                        r.Error = "zone 未生效（status != active）。请先到域名注册商把 NS 改成 Cloudflare 分配的两条 NS，再重试部署。";
+                        return r;
+                    }
+                    Step(r, log, onStep, "zone 已生效");
+
+                    // 5. 上传 worker
+                    using (var form = new MultipartFormDataContent())
+                    {
+                        var meta = new ByteArrayContent(Encoding.UTF8.GetBytes(
+                            "{\"body_part\":\"worker.js\",\"compatibility_date\":\"2025-09-26\"}"));
+                        meta.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                        form.Add(meta, "metadata", "metadata.json");
+
+                        var wc = new ByteArrayContent(js);
+                        wc.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/javascript");
+                        form.Add(wc, "worker.js", "worker.js");
+
+                        json = Send(c, HttpMethod.Put, Api + "/accounts/" + r.AccountId + "/workers/scripts/" + worker, form);
+                    }
+                    if (!IsOk(json)) { r.Error = "上传 worker 失败：" + ErrOf(json); return r; }
+                    Step(r, log, onStep, "worker 「" + worker + "」已上传（" + (js.Length / 1024) + " KB）");
+
+                    // 6. 绑自定义域
+                    var domainBody = "{\"environment\":\"production\",\"hostname\":\"" + r.Host +
+                                     "\",\"service\":\"" + worker + "\",\"zone_id\":\"" + r.ZoneId + "\"}";
+                    json = Send(c, HttpMethod.Put, Api + "/accounts/" + r.AccountId + "/workers/domains",
+                                new StringContent(domainBody, Encoding.UTF8, "application/json"));
+                    if (!IsOk(json))
+                    {
+                        var err = ErrOf(json);
+                        if (err.IndexOf("already", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            err.IndexOf("exist", StringComparison.OrdinalIgnoreCase) < 0)
+                        { r.Error = "绑定自定义域 " + r.Host + " 失败：" + err; return r; }
+                        Step(r, log, onStep, "自定义域已存在，跳过");
+                    }
+                    else Step(r, log, onStep, "已绑定 " + r.Host + " → " + worker);
+
+                    // 7. 验证
+                    var verified = false;
+                    using (var probe = new HttpClient())
+                    {
+                        probe.Timeout = TimeSpan.FromSeconds(20);
+                        for (int i = 0; i < 3 && !verified; i++)
+                        {
+                            if (i > 0) Thread.Sleep(3000);
+                            try
+                            {
+                                var resp = probe.GetAsync(r.Upstream + "/https://api.github.com/rate_limit").Result;
+                                verified = (int)resp.StatusCode == 200;
+                            }
+                            catch { }
+                        }
+                    }
+                    if (!verified) { r.Error = "部署完成但验证失败：访问 " + r.Upstream + " 未返回 200（DNS 传播通常需要 1~5 分钟，可稍后重试）"; return r; }
+                    Step(r, log, onStep, "验证通过：" + r.Upstream + "/https://api.github.com/rate_limit → 200");
+                }
+
+                // 8. 回填配置
+                cfg.Set("cfAccountId", r.AccountId);
+                cfg.CfToken = token.Trim();
+                cfg.Set("githubWebProxyUpstream", r.Upstream);
+                cfg.Set("probeHost", r.Host);
+
+                var urls = cfg.List("sourceUrls", "");
+                string raw = null;
+                for (int i = 0; i < urls.Length; i++)
+                    if (urls[i].IndexOf("raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase) >= 0) raw = urls[i];
+                if (raw != null)
+                {
+                    var next = new List<string>();
+                    for (int i = 0; i < urls.Length; i++)
+                        next.Add(urls[i].IndexOf("raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase) >= 0
+                                 ? r.Upstream + "/https://" + raw : urls[i]);
+                    cfg.Set("sourceUrls", string.Join("|", next.ToArray()));
+                }
+
+                var hosts = new List<string>(cfg.List("hostsDomains", ""));
+                if (!hosts.Any(x => string.Equals(x, r.Host, StringComparison.OrdinalIgnoreCase))) hosts.Insert(0, r.Host);
+                cfg.Set("hostsDomains", string.Join("|", hosts.ToArray()));
+                cfg.Save();
+
+                Step(r, log, onStep, "配置已回填：upstream=" + r.Upstream + "，probeHost=" + r.Host);
+                r.Ok = true;
+                return r;
+            }
+            catch (Exception ex)
+            {
+                var msg = ex.Message;
+                for (var ie = ex.InnerException; ie != null; ie = ie.InnerException) msg = msg + " <- " + ie.Message;
+                r.Error = "部署异常：" + msg;
+                return r;
+            }
         }
     }
 
