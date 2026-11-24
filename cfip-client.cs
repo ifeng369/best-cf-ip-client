@@ -2387,6 +2387,12 @@ namespace CfipClient
         }
 
         // 被抢占后重新指向我们的 PAC
+        // 系统代理是否已被完全释放（没有 PAC，也没开固定代理）
+        public static bool Cleared()
+        {
+            return Current().Trim().Length == 0 && ProxyEnableValue() == 0;
+        }
+
         public static void Ensure(Config cfg, Logger log)
         {
             try
@@ -2596,6 +2602,7 @@ namespace CfipClient
         private DateTime _nextRun = DateTime.MinValue;
         private bool _busy;
         private int _sysProxyTick;
+        private bool _sysProxyYield;
         private bool _reallyExit;
         private int _speedGen;
         private Font _boldFont;
@@ -2991,9 +2998,29 @@ namespace CfipClient
             PumpProxyLog();
             UpdateProxyStat();
             if (GitHubWebProxy.IsRunning && _cfg.Bool("githubWebProxySystemProxy", true))
+            if (GitHubWebProxy.IsRunning && _cfg.Bool("githubWebProxySystemProxy", true))
             {
                 _sysProxyTick++;
-                if (_sysProxyTick % 10 == 0) SystemProxy.Ensure(_cfg, _log);
+                if (_sysProxyTick % 10 == 0)
+                {
+                    int pacPort = _cfg.Int("githubProxyPort", 8080);
+                    if (!_sysProxyYield)
+                    {
+                        if (SystemProxy.Hijacked(pacPort))
+                        {
+                            _sysProxyYield = true;
+                            _log.Write("[webproxy] 系统代理已被其它程序接管（AutoConfigURL=\"" + SystemProxy.Current() + "\"），先让行，等它释放后再恢复");
+                        }
+                    }
+                    else if (SystemProxy.Cleared())
+                    {
+                        if (SystemProxy.Enable(pacPort, _log))
+                        {
+                            _sysProxyYield = false;
+                            _log.Write("[webproxy] 其它程序已释放系统代理，已恢复 PAC http://127.0.0.1:" + pacPort + "/proxy.pac");
+                        }
+                    }
+                }
             }
             if (!_busy && DateTime.Now >= _nextRun) RunCycle(true);
         }
@@ -3081,6 +3108,7 @@ namespace CfipClient
                     BeginInvoke(new Action(delegate
                     {
                         _chkProxy.Checked = ok;
+            _sysProxyYield = false;
                         UpdateProxyStat();
                         if (!ok)
                         {
