@@ -16,3 +16,4 @@ gh-proxy-ca.pfx
 git-proxy-undo.ini
 deploy.log
 deploy-out.txt
+config_bak*.ini

@@ -150,8 +150,8 @@ namespace CfipClient
             var cfg = new Config();
             cfg.Path = path;
             var d = new Dictionary<string, string>();
-            d["sourceUrls"] = "https://cdn.jsdelivr.net/gh/LancelotRar/best-cf-ips@main/best-cf-ip-scanned-top200.txt|https://gh.ifeng369.top/https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top200.txt|https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top200.txt";
-            d["probeHost"] = "best-cf-ip.ifeng369.top";
+            d["sourceUrls"] = "https://cdn.jsdelivr.net/gh/LancelotRar/best-cf-ips@main/best-cf-ip-scanned-top200.txt|https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top200.txt";
+            d["probeHost"] = "";
             d["probePath"] = "/cdn-cgi/trace";
             d["concurrency"] = "32";
             d["connectTimeoutMs"] = "2000";
@@ -161,14 +161,14 @@ namespace CfipClient
             d["maxTtfbMs"] = "6000";
             d["minPass"] = "15";
             d["topN"] = "30";
-            d["repoOwner"] = "ifeng369";
-            d["repoName"] = "best-cf-ip";
+            d["repoOwner"] = "";
+            d["repoName"] = "";
             d["repoBranch"] = "main";
             d["repoPath"] = "best-cf-ip.txt";
             d["commitMessage"] = "chore: update best-cf-ip.txt [skip ci]";
             d["tokenDpapi"] = "";
             d["hostsEnabled"] = "true";
-            d["hostsDomains"] = "gh.ifeng369.top|docker.ifeng369.top|v2.ifeng369.top|best-cf-ip.ifeng369.top";
+            d["hostsDomains"] = "";
             d["hostsVerify"] = "true";
             d["intervalMinutes"] = "60";
             d["runOnStart"] = "false";
@@ -181,9 +181,7 @@ namespace CfipClient
             d["githubGitProxy"] = "true";
             d["githubProxyPort"] = "8080";
             d["githubProxyDomains"] = string.Join("|", GitHubWebProxy.Known);
-            d["githubWebProxyUpstream"] = "https://gh.ifeng369.top";
-            d["githubConnectTimeoutMs"] = "1500";
-            d["githubHttpTimeoutMs"] = "3500";
+            d["githubWebProxyUpstream"] = "";
             foreach (var kv in d) cfg._items.Add(new KeyValuePair<string, string>(kv.Key, kv.Value));
             cfg.Save();
             return cfg;
@@ -489,10 +487,10 @@ namespace CfipClient
                     using (var ssl = new SslStream(ns, false))
                     {
                         sw.Restart();
-                        ssl.AuthenticateAsClient(cfg.Str("probeHost", "best-cf-ip.ifeng369.top"));
+                        ssl.AuthenticateAsClient(cfg.Str("probeHost", ""));
                         res.TlsMs = sw.Elapsed.TotalMilliseconds;
 
-                        var host = cfg.Str("probeHost", "best-cf-ip.ifeng369.top");
+                        var host = cfg.Str("probeHost", "");
                         var path = cfg.Str("probePath", "/cdn-cgi/trace");
                         var req = "GET " + path + " HTTP/1.1\r\nHost: " + host +
                                   "\r\nUser-Agent: cfip-client/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
@@ -576,7 +574,7 @@ namespace CfipClient
         {
             var token = cfg.Token;
             if (token.Length == 0) throw new Exception("没有配置 GitHub token，无法发布");
-            var owner = cfg.Str("repoOwner", "ifeng369");
+            var owner = cfg.Str("repoOwner", "");
             var repo = cfg.Str("repoName", "best-cf-ip");
             var branch = cfg.Str("repoBranch", "main");
             var path = cfg.Str("repoPath", "best-cf-ip.txt");
@@ -1210,7 +1208,7 @@ namespace CfipClient
         }
     }
 
-    /// <summary>方案 1：hosts 把 github.com 指向 127.0.0.1，本地 443 反向代理转发到 gh.ifeng369.top。</summary>
+    /// <summary>方案 1：hosts 把 github.com 指向 127.0.0.1，本地 443 反向代理转发到 Cloudflare Worker 上游。</summary>
     internal static class GitHubWebProxy
     {
         private static readonly object Sync = new object();
@@ -1293,7 +1291,7 @@ namespace CfipClient
 
         private static string Upstream(Config cfg)
         {
-            return cfg.Str("githubWebProxyUpstream", "https://gh.ifeng369.top").TrimEnd('/');
+            return cfg.Str("githubWebProxyUpstream", "").TrimEnd('/');
         }
 
         public static string Mode(Config cfg)
@@ -2438,7 +2436,14 @@ namespace CfipClient
                 {
                     using (var wiz = new WizardForm(_cfg, _log))
                     {
-                        if (wiz.ShowDialog(this) == DialogResult.OK) RefreshPublishButton();
+                        if (wiz.ShowDialog(this) != DialogResult.OK)
+                        {
+                            // 关闭向导（稍后配置）视为不继续使用：直接退出，不打开主界面
+                            _reallyExit = true;
+                            Close();
+                            return;
+                        }
+                        RefreshPublishButton();
                     }
                 }
                 if (_cfg.Bool("githubWebProxy", false)) StartProxy(false);
@@ -2878,6 +2883,59 @@ namespace CfipClient
         [DllImport("kernel32.dll")]
         private static extern bool AllocConsole();
 
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
+        /// <summary>枚举进程的顶层窗口（含收进托盘后隐藏的窗口）。</summary>
+        private static IntPtr FindTopWindow(uint pid)
+        {
+            IntPtr best = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                uint p;
+                GetWindowThreadProcessId(h, out p);
+                if (p == pid && GetWindowTextLength(h) > 0) { best = h; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return best;
+        }
+
+        /// <summary>把已在运行的实例叫到前台；找不到窗口就静默退出，不弹提示。</summary>
+        private static void ActivateExisting()
+        {
+            var me = Process.GetCurrentProcess();
+            foreach (var other in Process.GetProcessesByName(me.ProcessName))
+            {
+                if (other.Id == me.Id) continue;
+                var h = IntPtr.Zero;
+                for (int i = 0; i < 10 && h == IntPtr.Zero; i++)
+                {
+                    h = other.MainWindowHandle;
+                    if (h == IntPtr.Zero) h = FindTopWindow((uint)other.Id);
+                    if (h == IntPtr.Zero) Thread.Sleep(100);
+                }
+                if (h == IntPtr.Zero) continue;
+                ShowWindow(h, 9); // SW_RESTORE
+                ShowWindow(h, 5); // SW_SHOW（收进托盘时也能显示）
+                SetForegroundWindow(h);
+                return;
+            }
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -2925,7 +2983,14 @@ namespace CfipClient
 
             if (args.Any(a => string.Equals(a, "--wizard", StringComparison.OrdinalIgnoreCase)))
             {
-                Application.Run(new WizardForm(cfg, log));
+                using (var wiz = new WizardForm(cfg, log))
+                {
+                    if (wiz.ShowDialog() == DialogResult.OK)
+                    {
+                        // 部署完成后直接进入主界面，不要退出
+                        Application.Run(new MainForm(cfg, log));
+                    }
+                }
                 return 0;
             }
 
@@ -2962,7 +3027,8 @@ namespace CfipClient
             {
                 if (!created)
                 {
-                    MessageBox.Show("客户端已在运行。", "best-cf-ip client", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    // 已有实例：直接把它叫到前台（收进托盘的也显示出来），不再提示“已在运行”
+                    ActivateExisting();
                     return 0;
                 }
                 Application.EnableVisualStyles();
@@ -3328,6 +3394,7 @@ namespace CfipClient
             var js = WorkerJs();
             if (js == null || js.Length == 0) { r.Error = "找不到 worker.js（应内嵌在程序里，或与 exe 放在同一目录）"; return r; }
 
+            var autoHosts = new List<string>();
             try
             {
                 using (var c = Client(token.Trim()))
@@ -3421,6 +3488,31 @@ namespace CfipClient
                     }
                     else Step(r, log, onStep, "已绑定 " + r.Host + " → " + worker);
 
+                    // 6.5 收集该 zone 下所有指向 Worker 的自定义域（作为加速域名）
+                    autoHosts = new List<string>();
+                    try
+                    {
+                        for (int page = 1; page <= 20; page++)
+                        {
+                            var domJson = Send(c, HttpMethod.Get,
+                                Api + "/accounts/" + r.AccountId + "/workers/domains?per_page=100&page=" + page, null);
+                            if (!IsOk(domJson)) break;
+                            int got = 0;
+                            foreach (Match m in Regex.Matches(domJson, "\"hostname\"\\s*:\\s*\"(?<v>[^\"]+)\""))
+                            {
+                                got++;
+                                var h = m.Groups["v"].Value.Trim().ToLowerInvariant();
+                                if (h.Length == 0) continue;
+                                if (h != r.Zone && !h.EndsWith("." + r.Zone, StringComparison.OrdinalIgnoreCase)) continue;
+                                if (!autoHosts.Contains(h)) autoHosts.Add(h);
+                            }
+                            if (got < 100) break;
+                        }
+                    }
+                    catch { }
+                    if (autoHosts.Count > 0)
+                        Step(r, log, onStep, "发现 " + autoHosts.Count + " 个 Worker 自定义域：" + string.Join("，", autoHosts.ToArray()));
+
                     // 7. 验证
                     var verified = false;
                     using (var probe = new HttpClient())
@@ -3454,13 +3546,23 @@ namespace CfipClient
                 if (raw != null)
                 {
                     var next = new List<string>();
+                    bool done = false;
                     for (int i = 0; i < urls.Length; i++)
-                        next.Add(urls[i].IndexOf("raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase) >= 0
-                                 ? r.Upstream + "/https://" + raw : urls[i]);
+                    {
+                        bool isRaw = urls[i].IndexOf("raw.githubusercontent.com", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (isRaw && !done)
+                        {
+                            next.Add(r.Upstream + "/" + raw.Trim());
+                            done = true;
+                        }
+                        else if (!isRaw) next.Add(urls[i]);
+                    }
                     cfg.Set("sourceUrls", string.Join("|", next.ToArray()));
                 }
 
                 var hosts = new List<string>(cfg.List("hostsDomains", ""));
+                foreach (var h in autoHosts)
+                    if (!hosts.Any(x => string.Equals(x, h, StringComparison.OrdinalIgnoreCase))) hosts.Add(h);
                 if (!hosts.Any(x => string.Equals(x, r.Host, StringComparison.OrdinalIgnoreCase))) hosts.Insert(0, r.Host);
                 cfg.Set("hostsDomains", string.Join("|", hosts.ToArray()));
                 cfg.Save();
@@ -3540,7 +3642,7 @@ namespace CfipClient
 
             var bottom = new Panel();
             bottom.Dock = DockStyle.Bottom;
-            bottom.Height = 56;
+            bottom.Height = 66;
             bottom.Padding = new Padding(16, 10, 16, 10);
             Controls.Add(bottom);
 
@@ -3551,14 +3653,14 @@ namespace CfipClient
 
             var btnSkip = Ui.Button("稍后配置", 96);
             btnSkip.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            btnSkip.Location = new Point(bottom.Width - 210, 12);
+            btnSkip.Location = new Point(bottom.Width - 238, 12);
             btnSkip.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             bottom.Controls.Add(btnSkip);
 
             _btnGo.Text = "开始部署";
             Ui.Fit(_btnGo, 110);
             _btnGo.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            _btnGo.Location = new Point(bottom.Width - 110, 12);
+            _btnGo.Location = new Point(bottom.Width - 134, 12);
             _btnGo.Click += BtnGoClick;
             bottom.Controls.Add(_btnGo);
 
@@ -3750,7 +3852,7 @@ namespace CfipClient
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
 
             _txtRepo = AddRow(table, "发布仓库", RepoText(), null, 1, false);
-            AddSpan(table, "格式：owner/name，例如 ifeng369/best-cf-ip");
+            AddSpan(table, "格式：owner/name，例如 example/best-cf-ip");
             _txtBranch = AddRow(table, "分支", _cfg.Str("repoBranch", "main"), null, 1, false);
             _txtPath = AddRow(table, "文件", _cfg.Str("repoPath", "best-cf-ip.txt"), null, 1, false);
             _txtToken = AddRow(table, "PAT", "", null, 1, true, "留空不修改", true);
@@ -4149,7 +4251,7 @@ namespace CfipClient
             try { Icon = AppIcon.Load(); } catch { }
 
             var lbl = new Label();
-            lbl.Text = "勾选的域名走代理（经 gh.ifeng369.top），不勾选的走直连：";
+            lbl.Text = "勾选的域名走代理（经部署的 Worker 上游），不勾选的走直连：";
             lbl.AutoSize = true;
             lbl.Location = new Point(24, 20);
             Controls.Add(lbl);
