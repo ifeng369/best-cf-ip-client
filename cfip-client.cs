@@ -3154,9 +3154,12 @@ namespace CfipClient
             AddSpan(table, "格式：owner/name，例如 ifeng369/best-cf-ip");
             _txtBranch = AddRow(table, "分支", _cfg.Str("repoBranch", "main"), null, 1, false);
             _txtPath = AddRow(table, "文件", _cfg.Str("repoPath", "best-cf-ip.txt"), null, 1, false);
-            _txtToken = AddRow(table, "PAT（留空不修改）", "", null, 1, true);
-            _txtSource = AddRow(table, "数据源（每行一个）", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false);
-            _txtHosts = AddRow(table, "加速域名（每行一个，你在 Cloudflare 上配置的域名）", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 5, false);
+            _txtToken = AddRow(table, "PAT", "", null, 1, true);
+            AddSpan(table, "留空不修改");
+            _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false);
+            AddSpan(table, "每行一个");
+            _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 5, false);
+            AddSpan(table, "每行一个，你在 Cloudflare 上配置的域名");
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
             AddRow(table, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", 1, false);
             AddRow(table, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", 1, false);
