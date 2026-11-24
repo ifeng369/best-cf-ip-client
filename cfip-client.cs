@@ -3158,10 +3158,10 @@ namespace CfipClient
             AddSpan(table, "留空不修改");
             _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false);
             _txtSource.Margin = new Padding(0, 10, 0, 0);
-            AddSpan(table, "每行一个", new Padding(0, 2, 0, 14));
+            AddSpan(table, "每行一个", new Padding(0, -8, 0, 14));
             _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 5, false);
             _txtHosts.Margin = new Padding(0, 10, 0, 0);
-            AddSpan(table, "每行一个，你在 Cloudflare 上配置的域名", new Padding(0, 2, 0, 14));
+            AddSpan(table, "每行一个，你在 Cloudflare 上配置的域名", new Padding(0, -8, 0, 14));
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
             AddRow(table, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", 1, false);
             AddRow(table, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", 1, false);
