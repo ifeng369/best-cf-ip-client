@@ -159,10 +159,8 @@ namespace CfipClient
             d["connectTimeoutMs"] = "2000";
             d["httpTimeoutMs"] = "4000";
             d["probeBudgetMs"] = "12000";
-            d["round2Top"] = "60";
             d["maxTtfbMs"] = "6000";
             d["minPass"] = "15";
-            d["topN"] = "30";
             d["repoOwner"] = "";
             d["repoName"] = "";
             d["repoBranch"] = "main";
@@ -311,28 +309,12 @@ namespace CfipClient
 
                 var top1 = r1.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.Int("maxTtfbMs", 6000))
                              .OrderBy(x => x.Score).ToList();
-                int r2top = cfg.Int("round2Top", 60);
-                if (r2top > 0 && r2top < top1.Count) top1 = top1.Take(r2top).ToList();
+                
                 if (top1.Count == 0) throw new Exception("第一轮没有任何可用 IP");
 
                 log.Write("第二轮复测前 " + top1.Count + " 个");
                 var r2 = await ProbeAll(cfg, top1.Select(x => x.Cand).ToList(), 2, cfg.Int("round2Concurrency", 32), log, onEach);
 
-                // 第二轮里因网络抖动失败的（非 403）再测一次，避免把好 IP 误杀
-                var retry2 = r2.Where(x => !x.Ok && (x.Err == null || x.Err.IndexOf("403", StringComparison.Ordinal) < 0)).ToList();
-                if (retry2.Count > 0)
-                {
-                    log.Write("[retry] 第二轮重测 " + retry2.Count + " 个（上一轮非 403 失败）");
-                    var r2b = await ProbeAll(cfg, retry2.Select(x => x.Cand).ToList(), 2,
-                        Math.Max(4, cfg.Int("round2Concurrency", 32) / 2), log, null);
-                    var map2 = new Dictionary<string, ProbeResult>();
-                    foreach (var x in r2b) map2[x.Cand.Ip + ":" + x.Cand.Port] = x;
-                    for (int k2 = 0; k2 < r2.Count; k2++)
-                    {
-                        var key = r2[k2].Cand.Ip + ":" + r2[k2].Cand.Port;
-                        if (!r2[k2].Ok && map2.ContainsKey(key)) r2[k2] = map2[key];
-                    }
-                }
                 var good = r2.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.Int("maxTtfbMs", 6000))
                              .OrderBy(x => x.Score).ToList();
                 r.Round2Pass = good.Count;
@@ -345,9 +327,9 @@ namespace CfipClient
                 int minPass = cfg.Int("minPass", 15);
                 if (good.Count < minPass) throw new Exception("达标 IP 只有 " + good.Count + " 个（阈值 " + minPass + "），本轮作废，不覆盖远端");
 
-                int topN = cfg.Int("topN", 0);
-                var chosen = (topN <= 0 || topN > good.Count) ? good.ToList() : good.Take(topN).ToList();
+                var chosen = good.ToList();
                 r.Top = chosen;
+                log.Write("列表显示 " + chosen.Count + " 条");
                 r.BestIp = chosen[0].Cand.Ip;
                 r.BestScore = chosen[0].Score;
                 r.Text = Compose(chosen, DateTime.Now);
@@ -2495,6 +2477,17 @@ namespace CfipClient
 
             Load += delegate
             {
+                try
+                {
+                    var wa = Screen.FromControl(this).WorkingArea;
+                    int w = Math.Min(Width, 1240);
+                    int h = Math.Min(Height, 940);
+                    if (w > wa.Width - 20) w = Math.Max(880, wa.Width - 20);
+                    if (h > wa.Height - 48) h = Math.Max(600, wa.Height - 48);
+                    Size = new Size(w, h);
+                    CenterToScreen();
+                }
+                catch { }
                 FitGridColumns();
                 LoadState();
                 ScheduleNext();
