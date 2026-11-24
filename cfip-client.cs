@@ -155,9 +155,9 @@ namespace CfipClient
             d["probeHost"] = "";
             d["probePath"] = "/cdn-cgi/trace";
             d["githubCheckPath"] = "https://api.github.com/rate_limit";
-            d["concurrency"] = "8";
+            d["concurrency"] = "16";
             d["round2Concurrency"] = "8";
-            d["connectTimeoutMs"] = "1200";
+            d["connectTimeoutMs"] = "800";
             d["httpTimeoutMs"] = "4000";
             d["probeBudgetMs"] = "12000";
             d["maxTtfbMs"] = "6000";
@@ -312,11 +312,11 @@ namespace CfipClient
                 var cands = Parse(text);
                 r.Candidates = cands.Count;
                 if (cands.Count == 0) throw new Exception("上游没有解析出任何 IP");
-                log.Write("候选项 " + cands.Count + " 个，开始第一轮复测（并发 " + cfg.Int("concurrency", 32) + "）");
+                log.Write("候选项 " + cands.Count + " 个，开始第一轮复测（并发 " + cfg.Int("concurrency", 16) + "）");
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var totalSw = System.Diagnostics.Stopwatch.StartNew();
-                var r1 = await ProbeAll(cfg, cands, 1, cfg.Int("concurrency", 32), log, onEach);
+                var r1 = await ProbeAll(cfg, cands, 1, cfg.Int("concurrency", 16), log, onEach);
                 r.Round1Pass = r1.Count(x => x.Ok);
                 log.Write("第一轮通过 " + r.Round1Pass + "/" + cands.Count + "（耗时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s）");
                 sw.Restart();
@@ -563,7 +563,7 @@ namespace CfipClient
                 using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
                 {
                     var ar = sock.BeginConnect(pr.Cand.Ip, pr.Cand.Port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(cfg.Int("connectTimeoutMs", 1200)))
+                    if (!ar.AsyncWaitHandle.WaitOne(cfg.Int("connectTimeoutMs", 800)))
                         throw new TimeoutException("TCP 连接超时");
                     sock.EndConnect(ar);
 
@@ -670,7 +670,7 @@ namespace CfipClient
                 {
                     sw.Start();
                     var ar = sock.BeginConnect(cand.Ip, cand.Port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(cfg.Int("connectTimeoutMs", 1200)))
+                    if (!ar.AsyncWaitHandle.WaitOne(cfg.Int("connectTimeoutMs", 800)))
                         throw new TimeoutException("TCP 连接超时");
                     sock.EndConnect(ar);
                     res.ConnectMs = sw.Elapsed.TotalMilliseconds;
@@ -3276,7 +3276,7 @@ namespace CfipClient
             var noHosts = args.Any(a => string.Equals(a, "--no-hosts", StringComparison.OrdinalIgnoreCase));
 
             // 探测是阻塞式 TLS 握手，并发 = 线程数；不抬高线程池下限会被限流成“假超时”
-            int conc = Math.Max(32, cfg.Int("concurrency", 32));
+            int conc = Math.Max(32, cfg.Int("concurrency", 16));
             int minThreads, minIo;
             ThreadPool.GetMinThreads(out minThreads, out minIo);
             ThreadPool.SetMinThreads(Math.Max(minThreads, conc + 32), Math.Max(minIo, conc + 32));
@@ -4455,7 +4455,7 @@ namespace CfipClient
             AddInlineMixed(table,
                 new string[] { "检测并发", "复测并发", "定时（分钟）" },
                 new string[] { "concurrency", "round2Concurrency", "intervalMinutes" },
-                new string[] { _cfg.Str("concurrency", "8"), _cfg.Str("round2Concurrency", "8"), _cfg.Str("intervalMinutes", "60") },
+                new string[] { _cfg.Str("concurrency", "16"), _cfg.Str("round2Concurrency", "8"), _cfg.Str("intervalMinutes", "60") },
                 new int[] { 64, 64, 64 },
                 new string[] { "写 hosts", "校验 hosts" },
                 new string[] { "hostsEnabled", "hostsVerify" });
