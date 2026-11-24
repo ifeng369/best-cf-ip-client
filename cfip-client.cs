@@ -746,6 +746,11 @@ namespace CfipClient
 
         public static ApplyResult Apply(Config cfg, string ip, Logger log)
         {
+            return Apply(cfg, ip, log, true);
+        }
+
+        public static ApplyResult Apply(Config cfg, string ip, Logger log, bool verify)
+        {
             var res = new ApplyResult();
             var path = HostsPath;
             Encoding enc;
@@ -790,7 +795,7 @@ namespace CfipClient
             res.Message = "hosts 已更新为 " + ip + "（" + domains.Length + " 个域名）";
             log.Write(res.Message);
 
-            if (cfg.Bool("hostsVerify", true))
+            if (verify && cfg.Bool("hostsVerify", true))
             {
                 var bad = 0;
                 foreach (var d in domains)
@@ -2242,6 +2247,7 @@ namespace CfipClient
         private readonly Label _lblState = new Label();
         private readonly Label _lblNext = new Label();
         private readonly Label _lblIp = new Label();
+        private readonly ToolTip _gridTip = new ToolTip();
         private readonly Label _lblInfo = new Label();
         private readonly TextBox _txtLog = new TextBox();
         private readonly DataGridView _grid = new DataGridView();
@@ -2422,6 +2428,8 @@ namespace CfipClient
             _grid.Columns["idx"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             _grid.Columns["idx"].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
             _grid.ScrollBars = ScrollBars.Vertical;
+            _grid.CellDoubleClick += GridCellDoubleClick;
+            _gridTip.SetToolTip(_grid, "双击任意一行：把该 IP 写入 hosts");
 
             Controls.Add(_grid);
             Controls.Add(top);
@@ -2855,6 +2863,66 @@ namespace CfipClient
                 }
             }
             catch { }
+        }
+
+        private void GridCellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            try
+            {
+                if (_busy || e.RowIndex < 0 || e.RowIndex >= _grid.Rows.Count) return;
+                var cell = _grid.Rows[e.RowIndex].Cells[1].Value as string;
+                if (string.IsNullOrEmpty(cell)) return;
+                var ip = cell.Trim();
+
+                if (HostsManager.ReadManagedIps(_cfg).Contains(ip)) return;
+
+                _busy = true;
+                _btnRun.Enabled = false;
+                _btnProbe.Enabled = false;
+                _lblState.Text = "状态: 正在切换 hosts → " + ip;
+                _lblState.ForeColor = SystemColors.ControlText;
+                _log.Write("[hosts] 切换到 " + ip + " …");
+
+                Task.Factory.StartNew(delegate
+                {
+                    HostsManager.ApplyResult ar = null;
+                    string err = null;
+                    try { ar = HostsManager.Apply(_cfg, ip, _log, false); }
+                    catch (Exception ex) { err = ex.Message; }
+
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        _busy = false;
+                        _btnRun.Enabled = true;
+                        _btnProbe.Enabled = true;
+
+                        if (err != null || ar == null || !ar.Ok)
+                        {
+                            var msg = err != null ? err : (ar != null ? ar.Message : "未知错误");
+                            _log.Write("[hosts] 切换失败: " + msg);
+                            _lblState.Text = "状态: 切换 hosts 失败";
+                            _lblState.ForeColor = Color.Firebrick;
+                            MessageBox.Show(this, msg, "切换 hosts IP", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+
+                        _log.Write("[hosts] 已切换 hosts IP -> " + ip + (ar.Changed ? "（已写入）" : "（无变化）"));
+                        SetHostsLabel(ip);
+                        MarkHostsRows();
+                        _lblState.Text = "状态: 就绪（hosts 已切换为 " + ip + "）";
+                        _lblState.ForeColor = Color.FromArgb(20, 130, 60);
+                    });
+                });
+            }
+            catch (Exception ex) { _log.Write("[hosts] 双击切换异常: " + ex.Message); }
+        }
+
+        private void SetHostsLabel(string ip)
+        {
+            var t = _lblIp.Text;
+            int k = t.IndexOf("hosts:", StringComparison.Ordinal);
+            if (k < 0) { _lblIp.Text = t + "    hosts: " + ip; return; }
+            _lblIp.Text = t.Substring(0, k) + "hosts: " + ip;
         }
 
         private void ApplyResult(RunResult r)
