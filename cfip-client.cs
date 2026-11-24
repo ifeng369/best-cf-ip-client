@@ -2446,13 +2446,18 @@ namespace CfipClient
             }
         }
 
+        private bool CanPublish()
+        {
+            return _cfg.Token.Length > 0
+                   && _cfg.Str("repoOwner", "").Trim().Length > 0
+                   && _cfg.Str("repoName", "").Trim().Length > 0;
+        }
+
         private void RefreshPublishButton()
         {
-            bool ok = _cfg.Token.Length > 0
-                      && _cfg.Str("repoOwner", "").Length > 0
-                      && _cfg.Str("repoName", "").Length > 0;
+            bool ok = CanPublish();
             _btnRun.Visible = ok;
-            if (!ok) _log.Write("[config] 未配置 PAT 或发布仓库，已隐藏「检测并发布」按钮");
+            if (!ok) _log.Write("[config] 未配置 PAT 或发布仓库，已隐藏「检测并发布」按钮（定时只检测 IP，不同步数据）");
         }
 
         private void OpenConfig()
@@ -2522,6 +2527,11 @@ namespace CfipClient
         private void RunCycle(bool publish)
         {
             if (_busy) return;
+            if (publish && !CanPublish())
+            {
+                publish = false;
+                _log.Write("[config] 未配置 PAT 或发布仓库，本轮只检测 IP，不同步数据");
+            }
             _busy = true;
             // 手动或定时触发后，下一次定时都从本次开始时间重新计算
             ScheduleNext(DateTime.Now);
@@ -2678,7 +2688,12 @@ namespace CfipClient
                 var exit = 1;
                 try
                 {
-                    var r = Pipeline.Run(cfg, log, !dry, !dry && !noHosts, null).GetAwaiter().GetResult();
+                    bool canPublish = cfg.Token.Length > 0
+                                      && cfg.Str("repoOwner", "").Trim().Length > 0
+                                      && cfg.Str("repoName", "").Trim().Length > 0;
+                    bool doPublish = !dry && canPublish;
+                    if (!dry && !canPublish) Console.WriteLine("[config] 未配置 PAT 或发布仓库，只检测 IP，不同步数据");
+                    var r = Pipeline.Run(cfg, log, doPublish, !dry && !noHosts, null).GetAwaiter().GetResult();
                     if (!dry) { try { StateStore.Save(r); } catch { } }
                     Console.WriteLine("");
                     Console.WriteLine("[result] success=" + r.Success + " candidates=" + r.Candidates + " r1=" + r.Round1Pass +
@@ -2782,6 +2797,8 @@ namespace CfipClient
         private TextBox _txtSource;
         private TextBox _txtToken;
         private TextBox _txtRepo;
+        private TextBox _txtBranch;
+        private TextBox _txtPath;
         public bool ProxyChanged { get; private set; }
 
         public SettingsForm(Config cfg, Logger log)
@@ -2812,9 +2829,11 @@ namespace CfipClient
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
 
             _txtRepo = AddRow(table, "发布仓库", RepoText(), null, 1, false);
-            AddSpan(table, "格式：owner/name 分支 文件路径（空格分隔，后两项可省略）");
+            AddSpan(table, "格式：owner/name，例如 ifeng369/best-cf-ip");
+            _txtBranch = AddRow(table, "分支", _cfg.Str("repoBranch", "main"), null, 1, false);
+            _txtPath = AddRow(table, "文件", _cfg.Str("repoPath", "best-cf-ip.txt"), null, 1, false);
             _txtToken = AddRow(table, "PAT（留空不修改）", "", null, 1, true);
-            _txtSource = AddRow(table, "数据源（每行一个）", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 7, false);
+            _txtSource = AddRow(table, "数据源（每行一个）", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false);
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
             AddRow(table, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", 1, false);
             AddRow(table, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", 1, false);
@@ -2868,7 +2887,7 @@ namespace CfipClient
             var name = _cfg.Str("repoName", "");
             var repo = owner;
             if (name.Length > 0) repo = owner.Length > 0 ? owner + "/" + name : name;
-            return repo + " " + _cfg.Str("repoBranch", "main") + " " + _cfg.Str("repoPath", "best-cf-ip.txt");
+            return repo;
         }
 
         private TextBox AddRow(TableLayoutPanel table, string label, string value, string key, int lines, bool password)
@@ -2937,15 +2956,9 @@ namespace CfipClient
         {
             try
             {
-                var lines = new List<string>();
-                foreach (var ln in _txtRepo.Text.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                var repo = _txtRepo.Text.Trim();
+                if (repo.Length > 0)
                 {
-                    var s = ln.Trim();
-                    if (s.Length > 0) lines.Add(s);
-                }
-                if (lines.Count > 0)
-                {
-                    var repo = lines[0];
                     int slash = repo.IndexOf('/');
                     if (slash > 0)
                     {
@@ -2956,9 +2969,11 @@ namespace CfipClient
                     {
                         _cfg.Set("repoName", repo);
                     }
-                    if (lines.Count > 1) _cfg.Set("repoBranch", lines[1]);
-                    if (lines.Count > 2) _cfg.Set("repoPath", lines[2]);
                 }
+                var branch = _txtBranch.Text.Trim();
+                if (branch.Length > 0) _cfg.Set("repoBranch", branch);
+                var path = _txtPath.Text.Trim();
+                if (path.Length > 0) _cfg.Set("repoPath", path);
 
                 foreach (var kv in _edits)
                 {
