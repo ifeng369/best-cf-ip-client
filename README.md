@@ -39,7 +39,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 ## Cloudflare IP 优选
 
 - 抓取多个源（jsDelivr → gh.ifeng369.top → raw 依次回退），取第一个可用的候选列表
-- 两轮探测：TCP 连接 → TLS 握手（严格校验证书）→ `GET /cdn-cgi/trace`，取 TLS+TTFB 作为分数
+- 两轮探测：第一轮 TCP 握手 → TLS 握手（严格校验证书）→ `GET /cdn-cgi/trace`；第二轮用 GitHub 真实响应校验（默认 `GET /https://api.github.com/rate_limit`，必须 200 且返回 rate_limit JSON），403/错误页的边缘 IP 直接剔除
 - 生成 `best-cf-ip.txt`（格式与上游脚本一致）推送到 `ifeng369/best-cf-ip`，内容不变则跳过提交
 - 把最优 IP 写进 hosts 的 `# >>> best-cf-ip client managed` 块，写前备份、改后刷新 DNS，IP 抖动时沿用仍可用且分数接近的旧 IP
 
@@ -78,6 +78,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 | --- | --- | --- |
 | `sourceUrls` | jsDelivr\|gh.ifeng369.top\|raw | CF IP 列表源，`|` 分隔依次回退 |
 | `probeHost` / `probePath` | best-cf-ip.ifeng369.top / /cdn-cgi/trace | 探测目标 |
+| `githubCheckPath` | /https://api.github.com/rate_limit | 第二轮 GitHub 校验路径（403 会被剔除） |
 | `concurrency` / `round2Concurrency` | 32 / 32 | 两轮并发 |
 | `minPass` | 15 | 最少通过数 |
 | `intervalMinutes` | 60 | 定时检测间隔 |

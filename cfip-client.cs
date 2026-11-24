@@ -153,6 +153,7 @@ namespace CfipClient
             d["sourceUrls"] = "https://cdn.jsdelivr.net/gh/LancelotRar/best-cf-ips@main/best-cf-ip-scanned-top200.txt|https://raw.githubusercontent.com/LancelotRar/best-cf-ips/main/best-cf-ip-scanned-top200.txt";
             d["probeHost"] = "";
             d["probePath"] = "/cdn-cgi/trace";
+            d["githubCheckPath"] = "/https://api.github.com/rate_limit";
             d["concurrency"] = "32";
             d["connectTimeoutMs"] = "2000";
             d["httpTimeoutMs"] = "4000";
@@ -315,9 +316,29 @@ namespace CfipClient
 
                 log.Write("第二轮复测前 " + top1.Count + " 个");
                 var r2 = await ProbeAll(cfg, top1.Select(x => x.Cand).ToList(), 2, cfg.Int("round2Concurrency", 32), log, onEach);
+
+                // 第二轮里因网络抖动失败的（非 403）再测一次，避免把好 IP 误杀
+                var retry2 = r2.Where(x => !x.Ok && (x.Err == null || x.Err.IndexOf("403", StringComparison.Ordinal) < 0)).ToList();
+                if (retry2.Count > 0)
+                {
+                    log.Write("[retry] 第二轮重测 " + retry2.Count + " 个（上一轮非 403 失败）");
+                    var r2b = await ProbeAll(cfg, retry2.Select(x => x.Cand).ToList(), 2,
+                        Math.Max(4, cfg.Int("round2Concurrency", 32) / 2), log, null);
+                    var map2 = new Dictionary<string, ProbeResult>();
+                    foreach (var x in r2b) map2[x.Cand.Ip + ":" + x.Cand.Port] = x;
+                    for (int k2 = 0; k2 < r2.Count; k2++)
+                    {
+                        var key = r2[k2].Cand.Ip + ":" + r2[k2].Cand.Port;
+                        if (!r2[k2].Ok && map2.ContainsKey(key)) r2[k2] = map2[key];
+                    }
+                }
                 var good = r2.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.Int("maxTtfbMs", 6000))
                              .OrderBy(x => x.Score).ToList();
                 r.Round2Pass = good.Count;
+                var gh403 = r2.Count(x => !x.Ok && x.Err != null && x.Err.IndexOf("403", StringComparison.Ordinal) >= 0);
+                if (gh403 > 0) log.Write("第二轮已过滤 GitHub 403 边缘 IP " + gh403 + " 个");
+                foreach (var g in r2.Where(x => !x.Ok && x.Err != null).GroupBy(x => x.Err).OrderByDescending(g2 => g2.Count()).Take(3))
+                    log.Write("[dbg] 第二轮失败 x" + g.Count() + ": " + g.Key);
                 log.Write("第二轮通过 " + good.Count);
 
                 int minPass = cfg.Int("minPass", 15);
@@ -491,7 +512,9 @@ namespace CfipClient
                         res.TlsMs = sw.Elapsed.TotalMilliseconds;
 
                         var host = cfg.Str("probeHost", "");
-                        var path = cfg.Str("probePath", "/cdn-cgi/trace");
+                        var path = res.Round >= 2
+                            ? cfg.Str("githubCheckPath", "/https://api.github.com/rate_limit")
+                            : cfg.Str("probePath", "/cdn-cgi/trace");
                         var req = "GET " + path + " HTTP/1.1\r\nHost: " + host +
                                   "\r\nUser-Agent: cfip-client/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
                         var reqBytes = Encoding.ASCII.GetBytes(req);
@@ -514,8 +537,20 @@ namespace CfipClient
 
                         var body = Encoding.ASCII.GetString(ms.ToArray());
                         if (body.IndexOf(" 200 ", StringComparison.Ordinal) < 0 && !body.StartsWith("HTTP/1.1 200"))
-                            throw new Exception("HTTP 状态异常");
-                        if (body.IndexOf("colo=", StringComparison.Ordinal) < 0)
+                        {
+                            var head = body.Length > 80 ? body.Substring(0, 80) : body;
+                            head = head.Replace("\r", " ").Replace("\n", " ").Trim();
+                            throw new Exception("HTTP " + head);
+                        }
+                        if (res.Round >= 2)
+                        {
+                            if (body.IndexOf("error code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                body.IndexOf("403 Forbidden", StringComparison.OrdinalIgnoreCase) >= 0)
+                                throw new Exception("GitHub 返回 403/错误页");
+                            if (body.IndexOf("\"rate\"", StringComparison.Ordinal) < 0)
+                                throw new Exception("GitHub 响应异常（非 rate_limit）");
+                        }
+                        else if (body.IndexOf("colo=", StringComparison.Ordinal) < 0)
                             throw new Exception("响应内容不含 colo");
                         res.Ok = true;
                     }
