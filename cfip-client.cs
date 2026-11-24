@@ -3156,12 +3156,10 @@ namespace CfipClient
             _txtPath = AddRow(table, "文件", _cfg.Str("repoPath", "best-cf-ip.txt"), null, 1, false);
             _txtToken = AddRow(table, "PAT", "", null, 1, true);
             AddSpan(table, "留空不修改");
-            _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false);
+            _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false, "每行一个");
             _txtSource.Margin = new Padding(0, 10, 0, 0);
-            AddSpan(table, "每行一个", new Padding(0, -8, 0, 14));
-            _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 5, false);
+            _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 5, false, "每行一个，你在 Cloudflare 上配置的域名");
             _txtHosts.Margin = new Padding(0, 10, 0, 0);
-            AddSpan(table, "每行一个，你在 Cloudflare 上配置的域名", new Padding(0, -8, 0, 14));
             AddRow(table, "探测域名", _cfg.Str("probeHost", ""), "probeHost", 1, false);
             AddRow(table, "检测并发", _cfg.Str("concurrency", "32"), "concurrency", 1, false);
             AddRow(table, "复测并发", _cfg.Str("round2Concurrency", "32"), "round2Concurrency", 1, false);
@@ -3220,16 +3218,50 @@ namespace CfipClient
 
         private TextBox AddRow(TableLayoutPanel table, string label, string value, string key, int lines, bool password)
         {
+            return AddRow(table, label, value, key, lines, password, null);
+        }
+
+        private TextBox AddRow(TableLayoutPanel table, string label, string value, string key, int lines, bool password, string hint)
+        {
             int row = table.RowCount;
             table.RowCount = row + 1;
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            var lbl = new Label();
-            lbl.Text = label;
-            lbl.AutoSize = true;
-            lbl.Anchor = AnchorStyles.Left;
-            lbl.Margin = new Padding(0, 12, 24, 12);
-            table.Controls.Add(lbl, 0, row);
+            if (hint != null)
+            {
+                var stack = new FlowLayoutPanel();
+                stack.FlowDirection = FlowDirection.TopDown;
+                stack.WrapContents = false;
+                stack.AutoSize = true;
+                stack.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                stack.Anchor = AnchorStyles.Left;
+                stack.Margin = new Padding(0, 12, 24, 12);
+
+                var lblTop = new Label();
+                lblTop.Text = label;
+                lblTop.AutoSize = true;
+                lblTop.Margin = new Padding(0, 0, 0, 2);
+
+                var lblHint = new Label();
+                lblHint.Text = hint;
+                lblHint.AutoSize = true;
+                lblHint.ForeColor = SystemColors.GrayText;
+                lblHint.MaximumSize = new Size(190, 0);
+                lblHint.Margin = new Padding(0);
+
+                stack.Controls.Add(lblTop);
+                stack.Controls.Add(lblHint);
+                table.Controls.Add(stack, 0, row);
+            }
+            else
+            {
+                var lbl = new Label();
+                lbl.Text = label;
+                lbl.AutoSize = true;
+                lbl.Anchor = AnchorStyles.Left;
+                lbl.Margin = new Padding(0, 12, 24, 12);
+                table.Controls.Add(lbl, 0, row);
+            }
 
             var tb = new TextBox();
             tb.Text = value;
