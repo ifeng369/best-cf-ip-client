@@ -55,7 +55,8 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 
 | 作用域 | 权限 | 说明 |
 | --- | --- | --- |
-| 账号（Account） | `Workers Scripts` → **Edit** | 上传/覆盖 Worker 脚本（名 `gh`）、绑定 Worker 自定义域、读取已有自定义域 |
+| 账号（Account） | `Workers` → **Editor** | 实测必需：新版权限组，绑定 Worker 自定义域/读取 worker 设置时校验它；只勾 `Workers Scripts: Edit` 会在绑定或验证步骤报权限不足 |
+| 账号（Account） | `Workers Scripts` → **Edit** | 上传/覆盖 Worker 脚本（名 `gh`） |
 | 账号（Account） | `Account Settings` → **Read** | 读账号 ID（留空账号 ID 时自动获取） |
 | 区域（Zone） | `Zone` → **Read** | 按域名查 zone、轮询 zone 是否 active |
 | 区域（Zone） | `DNS` → **Edit** | 绑定自定义域时自动建 DNS 记录（若你在面板手工加过，可省） |
@@ -63,7 +64,9 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 
 区域策略的资源范围：Include → Specific zone → 填你要部署的域名（如 `example.com`）；账号策略的资源范围：Include → 你的账号。
 
-**不需要**勾的：`Workers KV`、`R2`、`AI`、`Containers`、`Workers Tail`、`Observability`、`Account DNS Settings`，以及 Developer Platform 里最上面那组 `Workers`（Metadata/Content Read-only、Editor、Admin）——`Workers Scripts: Edit` 已经覆盖部署所需。
+**不需要**勾的：`Workers KV`、`R2`、`AI`、`Containers`、`Workers Tail`、`Observability`、`Account DNS Settings`。
+
+注意 Developer Platform 里有两组相近的权限，容易看混：最上面那组是 `Workers`（Metadata Read-only / Content Read-only / **Editor** / Admin），下面还单独有一组 `Workers Scripts`（Read / Edit）。**两组都要勾**：`Workers → Editor` + `Workers Scripts → Edit`。只勾后者实测在绑定自定义域或验证时会报权限不足。
 
 在「区域」作用域里搜不到 `Zone` / `DNS` / `Workers Routes` 时，说明当前策略块的作用域是「账号」，点「+ 添加策略」把作用域切到「区域」就会出现。
 
