@@ -3154,8 +3154,7 @@ namespace CfipClient
             AddSpan(table, "格式：owner/name，例如 ifeng369/best-cf-ip");
             _txtBranch = AddRow(table, "分支", _cfg.Str("repoBranch", "main"), null, 1, false);
             _txtPath = AddRow(table, "文件", _cfg.Str("repoPath", "best-cf-ip.txt"), null, 1, false);
-            _txtToken = AddRow(table, "PAT", "", null, 1, true);
-            AddSpan(table, "留空不修改");
+            _txtToken = AddRow(table, "PAT", "", null, 1, true, "留空不修改", true);
             _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false, "每行一个");
             _txtSource.Margin = new Padding(0, 10, 0, 0);
             _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 3, false, "每行一个，你在 Cloudflare 上配置的域名");
@@ -3224,6 +3223,11 @@ namespace CfipClient
 
         private TextBox AddRow(TableLayoutPanel table, string label, string value, string key, int lines, bool password, string hint)
         {
+            return AddRow(table, label, value, key, lines, password, hint, false);
+        }
+
+        private TextBox AddRow(TableLayoutPanel table, string label, string value, string key, int lines, bool password, string hint, bool hintInline)
+        {
             int row = table.RowCount;
             table.RowCount = row + 1;
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -3231,7 +3235,7 @@ namespace CfipClient
             if (hint != null)
             {
                 var stack = new FlowLayoutPanel();
-                stack.FlowDirection = FlowDirection.TopDown;
+                stack.FlowDirection = hintInline ? FlowDirection.LeftToRight : FlowDirection.TopDown;
                 stack.WrapContents = false;
                 stack.AutoSize = true;
                 stack.AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -3241,14 +3245,16 @@ namespace CfipClient
                 var lblTop = new Label();
                 lblTop.Text = label;
                 lblTop.AutoSize = true;
-                lblTop.Margin = new Padding(0, 0, 0, 2);
+                lblTop.Margin = hintInline ? new Padding(0, 0, 0, 0) : new Padding(0, 0, 0, 2);
 
                 var lblHint = new Label();
                 lblHint.Text = hint;
                 lblHint.AutoSize = true;
                 lblHint.ForeColor = SystemColors.GrayText;
-                lblHint.MaximumSize = new Size(190, 0);
-                lblHint.Margin = new Padding(0, Math.Max(2, lblHint.Font.Height / 2), 0, 0);
+                lblHint.MaximumSize = hintInline ? new Size(0, 0) : new Size(190, 0);
+                lblHint.Margin = hintInline
+                    ? new Padding(10, 0, 0, 0)
+                    : new Padding(0, Math.Max(2, lblHint.Font.Height / 2), 0, 0);
 
                 stack.Controls.Add(lblTop);
                 stack.Controls.Add(lblHint);
