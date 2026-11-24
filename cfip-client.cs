@@ -2124,7 +2124,7 @@ namespace CfipClient
             top.Controls.Add(_lblIp);
             top.Controls.Add(_lblInfo);
 
-            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 230, Padding = new Padding(12, 6, 12, 10) };
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 320, Padding = new Padding(12, 6, 12, 10) };
 
             var barWrap = new Panel { Dock = DockStyle.Top, Height = 44 };
             var bars = new FlowLayoutPanel
