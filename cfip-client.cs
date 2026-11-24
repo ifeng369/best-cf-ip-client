@@ -640,6 +640,8 @@ namespace CfipClient
         private const string GhEnd = "# <<< github direct managed <<<";
         private const string PxBegin = "# >>> github web proxy managed (do not edit) >>>";
         private const string PxEnd = "# <<< github web proxy managed <<<";
+        private const string CbBegin = "# >>> custom hosts managed (do not edit) >>>";
+        private const string CbEnd = "# <<< custom hosts managed <<<";
 
         public static string HostsPath
         {
@@ -847,6 +849,97 @@ namespace CfipClient
             res.Ok = true;
             res.Changed = true;
             res.Message = "GitHub hosts 已更新（" + lines.Count + " 个域名）";
+            log.Write(res.Message);
+            return res;
+        }
+
+        /// <summary>读取 Cloudflare 块的每一行（"ip domain"，保持块内顺序）。</summary>
+        public static List<string> ReadManagedLines()
+        {
+            var lines = new List<string>();
+            try
+            {
+                if (!File.Exists(HostsPath)) return lines;
+                var text = File.ReadAllText(HostsPath, Encoding.UTF8);
+                var m = Regex.Match(text, Regex.Escape(Begin) + "[\\s\\S]*?" + Regex.Escape(End));
+                if (!m.Success) return lines;
+                foreach (Match line in Regex.Matches(m.Value, @"^[ \t]*(?<ip>\S+)[ \t]+(?<d>[^\s#]+)", RegexOptions.Multiline))
+                {
+                    var ip = line.Groups["ip"].Value;
+                    if (ip.StartsWith("#") || ip.StartsWith(";")) continue;
+                    if (!Regex.IsMatch(ip, @"^\d{1,3}(?:\.\d{1,3}){3}$")) continue;
+                    lines.Add(ip + " " + line.Groups["d"].Value);
+                }
+            }
+            catch { }
+            return lines;
+        }
+
+        /// <summary>读取自定义块内容（原样，不含块标记）。</summary>
+        public static string ReadCustomText()
+        {
+            try
+            {
+                if (!File.Exists(HostsPath)) return "";
+                var text = File.ReadAllText(HostsPath, Encoding.UTF8);
+                var m = Regex.Match(text, Regex.Escape(CbBegin) + "[\\s\\S]*?" + Regex.Escape(CbEnd));
+                if (!m.Success) return "";
+                var inner = m.Value;
+                inner = inner.Substring(CbBegin.Length);
+                inner = inner.Substring(0, inner.Length - CbEnd.Length);
+                return inner.Trim('\r', '\n');
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>写入自定义块；lines 为空时删除该块。</summary>
+        public static ApplyResult ApplyCustom(Config cfg, List<string> lines, Logger log)
+        {
+            var res = new ApplyResult();
+            var path = HostsPath;
+            Encoding enc;
+            string text;
+            if (!TryRead(path, out text, out enc)) { res.Message = "无法读取 hosts"; return res; }
+
+            var nl = text.IndexOf("\r\n") >= 0 ? "\r\n" : "\n";
+            string next;
+            if (lines == null || lines.Count == 0)
+            {
+                next = Regex.Replace(text, Regex.Escape(CbBegin) + "[\\s\\S]*?" + Regex.Escape(CbEnd) + "\\s*(\\r?\\n)?", "");
+            }
+            else
+            {
+                var block = new StringBuilder();
+                block.Append(CbBegin).Append(nl);
+                foreach (var l in lines) block.Append(l).Append(nl);
+                block.Append(CbEnd).Append(nl);
+                next = ReplaceBlock(text, CbBegin, CbEnd, block.ToString(), nl);
+            }
+
+            if (next == text)
+            {
+                res.Ok = true;
+                res.Changed = false;
+                res.Message = "自定义 hosts 无需变更";
+                return res;
+            }
+
+            try
+            {
+                Backup(path, log);
+                File.WriteAllText(path, next, enc);
+            }
+            catch (Exception ex)
+            {
+                res.Message = "写入 hosts 失败: " + ex.Message;
+                return res;
+            }
+
+            FlushDns();
+            res.Ok = true;
+            res.Changed = true;
+            res.Message = "自定义 hosts 已更新（" + (lines == null ? 0 : lines.Count) + " 行）";
             log.Write(res.Message);
             return res;
         }
@@ -2151,8 +2244,8 @@ namespace CfipClient
             Ui.Fit(_btnConfig, 76);
             _btnLogs.Text = "打开日志";
             Ui.Fit(_btnLogs, 92);
-            _btnHosts.Text = "打开 hosts";
-            Ui.Fit(_btnHosts, 100);
+            _btnHosts.Text = "Hosts";
+            Ui.Fit(_btnHosts, 84);
 
             _chkStartup.Text = "开机启动";
             _chkStartup.AutoSize = true;
@@ -2170,7 +2263,7 @@ namespace CfipClient
             _btnProbe.Click += BtnProbeClick;
             _btnConfig.Click += delegate { OpenConfig(); };
             _btnLogs.Click += delegate { Process.Start("explorer.exe", Path.GetDirectoryName(_logPath())); };
-            _btnHosts.Click += delegate { Process.Start("notepad.exe", HostsManager.HostsPath); };
+            _btnHosts.Click += delegate { OpenHostsForm(); };
 
             bars.Controls.Add(_btnRun);
             bars.Controls.Add(_btnProbe);
@@ -2501,6 +2594,14 @@ namespace CfipClient
             }
         }
 
+        private void OpenHostsForm()
+        {
+            using (var dlg = new HostsForm(_cfg, _log))
+            {
+                dlg.ShowDialog(this);
+            }
+        }
+
         private void BtnProxyClick(object sender, EventArgs e)
         {
             bool want = _chkProxy.Checked;
@@ -2816,6 +2917,165 @@ namespace CfipClient
 {
     // 界面化配置：常用项直接在窗口里改，代理设置单独弹窗
     // 按当前字体自适应宽度的按钮：不同 DPI / 缩放下文字不会被截断
+    // Hosts 查看/编辑：上半是 Cloudflare 托管块（只读），下半是用户自定义块（可编辑、保存前校验）
+    internal class HostsForm : Form
+    {
+        private readonly Config _cfg;
+        private readonly Logger _log;
+        private readonly TextBox _txtSys = new TextBox();
+        private readonly TextBox _txtCustom = new TextBox();
+
+        public HostsForm(Config cfg, Logger log)
+        {
+            _cfg = cfg;
+            _log = log;
+            Text = "Hosts";
+            ClientSize = new Size(780, 660);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            Font = new Font("Microsoft YaHei UI", 9f);
+            Icon = AppIcon.Load();
+
+            var lblSys = new Label { Text = "系统生成（只读）", AutoSize = true, Location = new Point(16, 12) };
+            _txtSys.Multiline = true;
+            _txtSys.ReadOnly = true;
+            _txtSys.ScrollBars = ScrollBars.Vertical;
+            _txtSys.Font = new Font("Consolas", 9f);
+            _txtSys.BackColor = SystemColors.Window;
+            _txtSys.Location = new Point(16, 36);
+            _txtSys.Size = new Size(748, 210);
+
+            var lblCustom = new Label { Text = "自定义 hosts（一行一个：IP 域名，保存时自动整理格式）", AutoSize = true, Location = new Point(16, 256) };
+            _txtCustom.Multiline = true;
+            _txtCustom.ScrollBars = ScrollBars.Vertical;
+            _txtCustom.AcceptsReturn = true;
+            _txtCustom.WordWrap = false;
+            _txtCustom.Font = new Font("Consolas", 9f);
+            _txtCustom.Location = new Point(16, 280);
+            _txtCustom.Size = new Size(748, 300);
+
+            var foot = new FlowLayoutPanel
+            {
+                Location = new Point(16, 596),
+                Size = new Size(748, 44),
+                WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight
+            };
+            var btnOpen = Ui.Button("打开 hosts 文件", 120);
+            btnOpen.Click += delegate { try { Process.Start("notepad.exe", HostsManager.HostsPath); } catch (Exception ex) { MessageBox.Show(this, ex.Message, "打开失败"); } };
+            foot.Controls.Add(btnOpen);
+            Controls.Add(lblSys);
+            Controls.Add(_txtSys);
+            Controls.Add(lblCustom);
+            Controls.Add(_txtCustom);
+
+            var right = new FlowLayoutPanel
+            {
+                Size = new Size(210, 44),
+                Location = new Point(554, 596),
+                WrapContents = false,
+                FlowDirection = FlowDirection.RightToLeft
+            };
+            var btnCancel = Ui.Button("取消", 84);
+            btnCancel.DialogResult = DialogResult.Cancel;
+            var btnSave = Ui.Button("保存", 84);
+            btnSave.Click += BtnSaveClick;
+            right.Controls.Add(btnCancel);
+            right.Controls.Add(btnSave);
+            Controls.Add(right);
+            Controls.Add(foot);
+            AcceptButton = btnSave;
+            CancelButton = btnCancel;
+
+            Load += delegate { Reload(); _txtCustom.Focus(); };
+        }
+
+        private void Reload()
+        {
+            var sys = HostsManager.ReadManagedLines();
+            _txtSys.Text = string.Join("\r\n", sys.ToArray());
+            _txtSys.SelectionStart = 0;
+            _txtSys.SelectionLength = 0;
+            _txtCustom.Text = HostsManager.ReadCustomText().Replace("\r\n", "\n").Replace("\n", "\r\n");
+            _txtCustom.SelectionStart = _txtCustom.TextLength;
+        }
+
+        private static bool IsIp(string s)
+        {
+            System.Net.IPAddress addr;
+            return System.Net.IPAddress.TryParse(s, out addr);
+        }
+
+        private static readonly Regex HostRe = new Regex(@"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?$");
+
+        /// <summary>整理 + 校验；返回 null 表示有错误（error 里带行号）。</summary>
+        private List<string> BuildCustomLines(out string error)
+        {
+            error = null;
+            var outp = new List<string>();
+            var raw = _txtCustom.Text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            for (int i = 0; i < raw.Length; i++)
+            {
+                var line = raw[i].Trim();
+                if (line.Length == 0) continue;
+                if (line.StartsWith("#") || line.StartsWith(";"))
+                {
+                    outp.Add(line);
+                    continue;
+                }
+                var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2)
+                {
+                    error = "第 " + (i + 1) + " 行格式不对，应为：IP 域名";
+                    return null;
+                }
+                if (!IsIp(parts[0]))
+                {
+                    error = "第 " + (i + 1) + " 行 IP 不合法：" + parts[0];
+                    return null;
+                }
+                for (int k = 1; k < parts.Length; k++)
+                {
+                    if (!HostRe.IsMatch(parts[k]))
+                    {
+                        error = "第 " + (i + 1) + " 行域名不合法：" + parts[k];
+                        return null;
+                    }
+                }
+                outp.Add(parts[0] + " " + string.Join(" ", parts, 1, parts.Length - 1));
+            }
+            return outp;
+        }
+
+        private void BtnSaveClick(object sender, EventArgs e)
+        {
+            string err;
+            var lines = BuildCustomLines(out err);
+            if (lines == null)
+            {
+                MessageBox.Show(this, err, "格式错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var res = HostsManager.ApplyCustom(_cfg, lines, _log);
+            if (!res.Ok)
+            {
+                MessageBox.Show(this, res.Message, "保存失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            _txtCustom.Text = string.Join("\r\n", lines.ToArray());
+            _log.Write("[hosts] 自定义 hosts 已保存：" + lines.Count + " 行（" + res.Message + "）");
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
     internal static class Ui
     {
         public static void Fit(Button b, int minWidth)
