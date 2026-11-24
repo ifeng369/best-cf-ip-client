@@ -45,6 +45,41 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 
 定时完全由程序内的计时器负责（不用计划任务）。启动不自动跑，之后每 `intervalMinutes` 分钟一轮；手动点按钮会重算下次时间。关窗口收进托盘；托盘菜单可显示界面、立即检测、打开日志、退出。
 
+## Cloudflare API Token 权限（部署向导用）
+
+部署向导（`--deploy` / 界面里的「部署向导」）用**自己创建的 API Token** 调用 Cloudflare API，OAuth（wrangler 登录的那份令牌）读不了账号信息，不能拿来用。
+
+创建路径：Cloudflare 控制台 → 右上头像 → **My Profile → API Tokens → Create Token → Create Custom Token**。
+
+需要两个作用域的策略块：
+
+| 作用域 | 权限 | 说明 |
+| --- | --- | --- |
+| 账号（Account） | `Workers Scripts` → **Edit** | 上传/覆盖 Worker 脚本（名 `gh`）、绑定 Worker 自定义域、读取已有自定义域 |
+| 账号（Account） | `Account Settings` → **Read** | 读账号 ID（留空账号 ID 时自动获取） |
+| 区域（Zone） | `Zone` → **Read** | 按域名查 zone、轮询 zone 是否 active |
+| 区域（Zone） | `DNS` → **Edit** | 绑定自定义域时自动建 DNS 记录（若你在面板手工加过，可省） |
+| 区域（Zone） | `Workers Routes` → **Edit** | 把 `gh.<域名>` 绑到 Worker |
+
+区域策略的资源范围：Include → Specific zone → 填你要部署的域名（如 `example.com`）；账号策略的资源范围：Include → 你的账号。
+
+**不需要**勾的：`Workers KV`、`R2`、`AI`、`Containers`、`Workers Tail`、`Observability`、`Account DNS Settings`，以及 Developer Platform 里最上面那组 `Workers`（Metadata/Content Read-only、Editor、Admin）——`Workers Scripts: Edit` 已经覆盖部署所需。
+
+在「区域」作用域里搜不到 `Zone` / `DNS` / `Workers Routes` 时，说明当前策略块的作用域是「账号」，点「+ 添加策略」把作用域切到「区域」就会出现。
+
+程序实际调用的接口（权限不够时日志会指出是哪一步失败）：
+
+```
+GET    /user/tokens/verify
+GET    /accounts
+GET    /zones?name=<域名>
+POST   /zones                                  （zone 不存在时创建）
+GET    /zones/<zoneId>                         （轮询 status 直到 active）
+PUT    /accounts/<aid>/workers/scripts/gh      （multipart 上传 worker.js）
+PUT    /accounts/<aid>/workers/domains         （绑定 gh.<域名>）
+GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名下已有 Worker 自定义域，自动填入加速域名）
+```
+
 ## GitHub 代理（内置在 cfip-client）
 
 两种接入方式，改配置或点界面「设置」切换：
