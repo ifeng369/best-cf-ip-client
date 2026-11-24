@@ -3509,23 +3509,37 @@ namespace CfipClient
                 bar.BringToFront();
 
                 int sbw = SystemInformation.VerticalScrollBarWidth;
+                Action refresh = delegate
+                {
+                    try
+                    {
+                        int mp, mpg, mt;
+                        Metrics(inner, out mp, out mpg, out mt);
+                        bool need = mpg > 0 && mt > mpg;
+                        if (bar.Visible != need) bar.Visible = need;
+                        if (need) bar.Invalidate();
+                    }
+                    catch { }
+                };
                 EventHandler relayout = delegate
                 {
                     inner.SetBounds(0, 0, host.ClientSize.Width + sbw, host.ClientSize.Height);
                     int bw = Math.Max(BarWidth, (int)Math.Round(BarWidth * host.DeviceDpi / 96.0));
-                    bar.SetBounds(Math.Max(0, host.ClientSize.Width - bw), 0, bw, host.ClientSize.Height);
-                    bar.Invalidate();
+                    int pad = Math.Max(2, (int)Math.Round(3 * host.DeviceDpi / 96.0));
+                    bar.SetBounds(Math.Max(0, host.ClientSize.Width - bw), pad, bw,
+                                  Math.Max(24, host.ClientSize.Height - pad * 2));
+                    refresh();
                 };
                 host.Resize += delegate { relayout(null, EventArgs.Empty); };
-                inner.TextChanged += delegate { bar.Invalidate(); };
-                inner.Resize += delegate { bar.Invalidate(); };
-                inner.MouseWheel += delegate { bar.Invalidate(); };
+                inner.TextChanged += delegate { refresh(); };
+                inner.Resize += delegate { refresh(); };
+                inner.MouseWheel += delegate { refresh(); };
                 var g = inner as DataGridView;
-                if (g != null) g.Scroll += delegate { bar.Invalidate(); };
+                if (g != null) g.Scroll += delegate { refresh(); };
 
                 var sync = new System.Windows.Forms.Timer();
                 sync.Interval = 300;
-                sync.Tick += delegate { if (host.IsHandleCreated) bar.Invalidate(); };
+                sync.Tick += delegate { if (host.IsHandleCreated) refresh(); };
                 sync.Start();
                 host.Disposed += delegate { sync.Stop(); sync.Dispose(); };
 
@@ -3580,8 +3594,22 @@ namespace CfipClient
                 int thumb = ThumbHeight(page, total);
                 int y = ThumbTop(pos, page, total, thumb);
                 var fill = (_hot || _drag) ? Color.FromArgb(139, 145, 153) : Color.FromArgb(188, 194, 202);
+                int w = Math.Max(4, Width - 4);
+                int x = 2;
+                int r = Math.Min(w, thumb) / 2;
                 using (var b = new SolidBrush(fill))
-                    e.Graphics.FillRectangle(b, new Rectangle(2, y, Math.Max(4, Width - 4), thumb));
+                {
+                    if (thumb > w)
+                    {
+                        e.Graphics.FillRectangle(b, new Rectangle(x, y + r, w, thumb - r * 2));
+                        e.Graphics.FillEllipse(b, new Rectangle(x, y, w, r * 2));
+                        e.Graphics.FillEllipse(b, new Rectangle(x, y + thumb - r * 2, w, r * 2));
+                    }
+                    else
+                    {
+                        e.Graphics.FillEllipse(b, new Rectangle(x, y, w, thumb));
+                    }
+                }
             }
 
             private static GraphicsPath Round(Rectangle r, int d)
@@ -4202,7 +4230,7 @@ namespace CfipClient
             _log = log;
 
             Text = "配置";
-            ClientSize = new Size(760, 680);
+            ClientSize = new Size(760, 740);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -4211,6 +4239,15 @@ namespace CfipClient
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96F, 96F);
             try { Icon = AppIcon.Load(); } catch { }
+            Load += delegate
+            {
+                try
+                {
+                    var wa = Screen.FromControl(this).WorkingArea;
+                    if (Height > wa.Height - 40) Height = Math.Max(480, wa.Height - 40);
+                }
+                catch { }
+            };
 
             var panel = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(24, 20, 24, 16) };
 
