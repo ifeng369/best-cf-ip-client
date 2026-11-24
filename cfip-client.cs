@@ -717,6 +717,7 @@ namespace CfipClient
             }
 
             var nl = text.IndexOf("\r\n") >= 0 ? "\r\n" : "\n";
+            var prevIp = ReadManagedIp(cfg);
             var domains = Domains(cfg);
             var block = new StringBuilder();
             block.Append(Begin).Append(nl);
@@ -758,9 +759,33 @@ namespace CfipClient
                 }
                 if (bad > domains.Length / 2)
                 {
-                    res.Ok = false;
-                    res.Message = "hosts 校验失败 " + bad + "/" + domains.Length + "，保留写入但请人工确认";
-                    log.Write("[error] " + res.Message);
+                    if (!string.IsNullOrEmpty(prevIp) && prevIp != ip)
+                    {
+                        var rb = new StringBuilder();
+                        rb.Append(Begin).Append(nl);
+                        foreach (var d in domains) rb.Append(prevIp).Append(' ').Append(d).Append(nl);
+                        rb.Append(End).Append(nl);
+                        try
+                        {
+                            File.WriteAllText(path, ReplaceBlock(next, Begin, End, rb.ToString(), nl), enc);
+                            FlushDns();
+                            res.Ok = true;
+                            res.Message = "hosts 校验失败 " + bad + "/" + domains.Length + "，已回退到上一轮 IP " + prevIp;
+                            log.Write("[warn] " + res.Message);
+                        }
+                        catch (Exception rex)
+                        {
+                            res.Ok = false;
+                            res.Message = "hosts 校验失败 " + bad + "/" + domains.Length + "，回退写盘失败: " + rex.Message;
+                            log.Write("[error] " + res.Message);
+                        }
+                    }
+                    else
+                    {
+                        res.Ok = false;
+                        res.Message = "hosts 校验失败 " + bad + "/" + domains.Length + "，保留写入但请人工确认";
+                        log.Write("[error] " + res.Message);
+                    }
                 }
                 else
                 {
@@ -3129,7 +3154,7 @@ namespace CfipClient
             _log = log;
 
             Text = "配置";
-            ClientSize = new Size(760, 780);
+            ClientSize = new Size(760, 680);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
