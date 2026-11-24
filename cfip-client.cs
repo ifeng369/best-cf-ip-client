@@ -155,12 +155,21 @@ namespace CfipClient
             d["probeHost"] = "";
             d["probePath"] = "/cdn-cgi/trace";
             d["githubCheckPath"] = "https://api.github.com/rate_limit";
-            d["concurrency"] = "32";
-            d["connectTimeoutMs"] = "2000";
+            d["concurrency"] = "8";
+            d["round2Concurrency"] = "8";
+            d["connectTimeoutMs"] = "1200";
             d["httpTimeoutMs"] = "4000";
             d["probeBudgetMs"] = "12000";
             d["maxTtfbMs"] = "6000";
             d["minPass"] = "15";
+            d["probeSamples"] = "1";
+            d["adaptiveConcurrency"] = "false";
+            d["speedTestEnabled"] = "true";
+            d["speedTestPath"] = "https://raw.githubusercontent.com/torvalds/linux/master/kernel/sched/core.c";
+            d["speedCapBytes"] = "262144";
+            d["speedTop"] = "30";
+            d["speedConcurrency"] = "4";
+            d["round2Top"] = "50";
             d["repoOwner"] = "";
             d["repoName"] = "";
             d["repoBranch"] = "main";
@@ -247,6 +256,8 @@ namespace CfipClient
         public double TlsMs;
         public double TtfbMs;
         public int Round = 1;
+        public double SpeedKbps;
+        public string SpeedErr = "";
 
         public double Score { get { return TlsMs + TtfbMs; } }
     }
@@ -303,17 +314,23 @@ namespace CfipClient
                 if (cands.Count == 0) throw new Exception("上游没有解析出任何 IP");
                 log.Write("候选项 " + cands.Count + " 个，开始第一轮复测（并发 " + cfg.Int("concurrency", 32) + "）");
 
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var totalSw = System.Diagnostics.Stopwatch.StartNew();
                 var r1 = await ProbeAll(cfg, cands, 1, cfg.Int("concurrency", 32), log, onEach);
                 r.Round1Pass = r1.Count(x => x.Ok);
-                log.Write("第一轮通过 " + r.Round1Pass + "/" + cands.Count);
+                log.Write("第一轮通过 " + r.Round1Pass + "/" + cands.Count + "（耗时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s）");
+                sw.Restart();
 
                 var top1 = r1.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.Int("maxTtfbMs", 6000))
                              .OrderBy(x => x.Score).ToList();
                 
                 if (top1.Count == 0) throw new Exception("第一轮没有任何可用 IP");
 
+                int r2top = cfg.Int("round2Top", 50);
+                if (r2top > 0 && top1.Count > r2top) top1 = top1.Take(r2top).ToList();
+
                 log.Write("第二轮复测前 " + top1.Count + " 个");
-                var r2 = await ProbeAll(cfg, top1.Select(x => x.Cand).ToList(), 2, cfg.Int("round2Concurrency", 32), log, onEach);
+                var r2 = await ProbeAll(cfg, top1.Select(x => x.Cand).ToList(), 2, cfg.Int("round2Concurrency", 8), log, onEach);
 
                 var good = r2.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.Int("maxTtfbMs", 6000))
                              .OrderBy(x => x.Score).ToList();
@@ -322,14 +339,33 @@ namespace CfipClient
                 if (gh403 > 0) log.Write("第二轮已过滤 GitHub 403 边缘 IP " + gh403 + " 个");
                 foreach (var g in r2.Where(x => !x.Ok && x.Err != null).GroupBy(x => x.Err).OrderByDescending(g2 => g2.Count()).Take(3))
                     log.Write("[dbg] 第二轮失败 x" + g.Count() + ": " + g.Key);
-                log.Write("第二轮通过 " + good.Count);
+                log.Write("第二轮通过 " + good.Count + "（耗时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s）");
+                sw.Restart();
 
                 int minPass = cfg.Int("minPass", 15);
                 if (good.Count < minPass) throw new Exception("达标 IP 只有 " + good.Count + " 个（阈值 " + minPass + "），本轮作废，不覆盖远端");
 
                 var chosen = good.ToList();
+                if (cfg.Bool("speedTestEnabled", true) && good.Count > 0)
+                {
+                    int st = cfg.Int("speedTop", 30);
+                    log.Write("测速 " + (st <= 0 || st > good.Count ? good.Count : st) + " 个（并发 " + cfg.Int("speedConcurrency", 4) + "，每个 " + (cfg.Int("speedCapBytes", 262144) / 1024) + " KB）…");
+                    await SpeedAll(cfg, good, log, onEach).ConfigureAwait(false);
+                    var sp = good.Where(x => x.SpeedKbps > 0).ToList();
+                    log.Write("测速完成 " + sp.Count + "/" + good.Count + " 个" + (sp.Count > 0 ? "，最快 " + sp.Max(x => x.SpeedKbps).ToString("0") + " KB/s" : ""));
+                    log.Write("[time] 测速用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s");
+
+                    if (sp.Count > 0)
+                    {
+                        var measured = good.Where(x => x.SpeedKbps > 0).ToList();
+                        var rest = good.Where(x => x.SpeedKbps <= 0).ToList();
+                        measured.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
+                        rest.Sort((a, b) => a.Score.CompareTo(b.Score));
+                        chosen = measured.Concat(rest).ToList();
+                    }
+                }
                 r.Top = chosen;
-                log.Write("列表显示 " + chosen.Count + " 条");
+                log.Write("列表显示 " + chosen.Count + " 条（总耗时 " + totalSw.Elapsed.TotalSeconds.ToString("0.0") + " s）");
                 r.BestIp = chosen[0].Cand.Ip;
                 r.BestScore = chosen[0].Score;
                 r.Text = Compose(chosen, DateTime.Now);
@@ -431,26 +467,183 @@ namespace CfipClient
 
         private static async Task<List<ProbeResult>> ProbeAll(Config cfg, List<Candidate> cands, int round, int conc, Logger log, Action<ProbeResult> onEach)
         {
-            conc = Math.Max(1, conc);
-            var sem = new SemaphoreSlim(conc);
-            var tasks = new List<Task<ProbeResult>>();
-            foreach (var c in cands)
+            int maxConc = Math.Max(1, conc);
+            int cur = maxConc;
+            int samples = round >= 2 ? Math.Max(1, Math.Min(5, cfg.Int("probeSamples", 1))) : 1;
+            bool adapt = cfg.Bool("adaptiveConcurrency", false);
+            var all = new List<ProbeResult>();
+            int idx = 0;
+            while (idx < cands.Count)
             {
-                var cand = c;
-                tasks.Add(Task.Run(async () =>
+                var batch = cands.Skip(idx).Take(cur).ToList();
+                idx += batch.Count;
+                var part = (await Task.WhenAll(batch.Select(c => ProbeSample(cfg, c, round, samples))).ConfigureAwait(false)).ToList();
+                if (onEach != null) foreach (var pr in part) { try { onEach(pr); } catch { } }
+                all.AddRange(part);
+
+                if (adapt && part.Count > 0)
                 {
-                    await sem.WaitAsync().ConfigureAwait(false);
-                    try
+                    double fail = part.Count(x => !x.Ok) / (double)part.Count;
+                    int next = cur;
+                    if (fail > 0.25 && cur > 8) next = Math.Max(8, cur / 2);
+                    else if (fail < 0.05 && cur < maxConc) next = Math.Min(maxConc, cur + 8);
+                    if (next != cur)
                     {
-                        var pr = await ProbeOne(cfg, cand, round).ConfigureAwait(false);
-                        if (onEach != null) { try { onEach(pr); } catch { } }
-                        return pr;
+                        log.Write("[adapt] 失败率 " + (fail * 100).ToString("0") + "%，并发 " + cur + " -> " + next);
+                        cur = next;
                     }
-                    finally { sem.Release(); }
-                }));
+                }
             }
-            var all = await Task.WhenAll(tasks).ConfigureAwait(false);
-            return all.ToList();
+            return all;
+        }
+
+        // 多次采样：TLS 取最小（最乐观），TTFB/连接取中位数；成功次数不足一半视为失败
+        private static async Task<ProbeResult> ProbeSample(Config cfg, Candidate cand, int round, int samples)
+        {
+            var oks = new List<ProbeResult>();
+            string lastErr = "";
+            for (int i = 0; i < samples; i++)
+            {
+                var one = await ProbeOne(cfg, cand, round).ConfigureAwait(false);
+                if (one.Ok) oks.Add(one); else lastErr = one.Err == null ? "" : one.Err;
+                if (i + 1 < samples) await Task.Delay(120).ConfigureAwait(false);
+            }
+
+            if (oks.Count == 0)
+                return new ProbeResult { Cand = cand, Round = round, Ok = false, Err = lastErr };
+
+            int need = Math.Max(1, (samples + 1) / 2);
+            var res = new ProbeResult { Cand = cand, Round = round, Ok = oks.Count >= need };
+            res.ConnectMs = Median(oks.Select(x => x.ConnectMs).ToList());
+            res.TlsMs = oks.Min(x => x.TlsMs);
+            res.TtfbMs = Median(oks.Select(x => x.TtfbMs).ToList());
+            if (!res.Ok) res.Err = "仅 " + oks.Count + "/" + samples + " 次成功";
+            return res;
+        }
+
+        private static double Median(List<double> v)
+        {
+            if (v == null || v.Count == 0) return 0;
+            v.Sort();
+            int m = v.Count / 2;
+            return v.Count % 2 == 1 ? v[m] : (v[m - 1] + v[m]) / 2.0;
+        }
+
+        // 吞吐测速：对分数靠前的若干 IP 下载一段固定上限的字节，算 KB/s
+        private static async Task SpeedAll(Config cfg, List<ProbeResult> list, Logger log, Action<ProbeResult> onEach)
+        {
+            int top = cfg.Int("speedTop", 30);
+            int conc = Math.Max(1, cfg.Int("speedConcurrency", 4));
+            var targets = (top <= 0 || top > list.Count) ? list : list.Take(top).ToList();
+            var sem = new SemaphoreSlim(conc);
+            var tasks = targets.Select(async pr =>
+            {
+                await sem.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    var item = pr;
+                    await Task.Run(() => SpeedSync(cfg, item)).ConfigureAwait(false);
+                }
+                finally { sem.Release(); }
+                if (onEach != null) { try { onEach(pr); } catch { } }
+            }).ToList();
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+
+        private static void SpeedSync(Config cfg, ProbeResult pr)
+        {
+            var sw = new Stopwatch();
+            try
+            {
+                var host = cfg.Str("probeHost", "");
+                var path = cfg.Str("speedTestPath", "https://raw.githubusercontent.com/torvalds/linux/master/kernel/sched/core.c");
+                if (path.Length == 0 || path[0] != '/') path = "/" + path;
+                int cap = Math.Max(32768, cfg.Int("speedCapBytes", 262144));
+
+                using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                {
+                    var ar = sock.BeginConnect(pr.Cand.Ip, pr.Cand.Port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(cfg.Int("connectTimeoutMs", 1200)))
+                        throw new TimeoutException("TCP 连接超时");
+                    sock.EndConnect(ar);
+
+                    int io = Math.Max(6000, cfg.Int("httpTimeoutMs", 4000) * 2);
+                    sock.ReceiveTimeout = io;
+                    sock.SendTimeout = io;
+
+                    using (var ns = new NetworkStream(sock, false))
+                    using (var ssl = new SslStream(ns, false))
+                    {
+                        ssl.AuthenticateAsClient(host);
+                        var req = "GET " + path + " HTTP/1.1\r\nHost: " + host +
+                                  "\r\nUser-Agent: cfip-client/1.0\r\nAccept: */*\r\nAccept-Encoding: identity\r\nRange: bytes=0-" +
+                                  (cap - 1) + "\r\nConnection: close\r\n\r\n";
+                        var rb = Encoding.ASCII.GetBytes(req);
+                        ssl.Write(rb, 0, rb.Length);
+                        ssl.Flush();
+
+                        var header = new MemoryStream();
+                        var one = new byte[1];
+                        int st = 0;
+                        while (header.Length < 8192)
+                        {
+                            int n = ssl.Read(one, 0, 1);
+                            if (n <= 0) break;
+                            header.WriteByte(one[0]);
+                            byte b = one[0];
+                            if (st == 0 && b == (byte)'\r') st = 1;
+                            else if (st == 1 && b == (byte)'\n') st = 2;
+                            else if (st == 2 && b == (byte)'\r') st = 3;
+                            else if (st == 3 && b == (byte)'\n') break;
+                            else st = 0;
+                        }
+
+                        var head = Encoding.ASCII.GetString(header.ToArray());
+                        bool okHead = head.IndexOf(" 200 ", StringComparison.Ordinal) >= 0 ||
+                                      head.IndexOf(" 206 ", StringComparison.Ordinal) >= 0;
+                        if (!okHead)
+                        {
+                            var line = head.Replace("\r", " ").Replace("\n", " ").Trim();
+                            if (line.Length > 80) line = line.Substring(0, 80);
+                            throw new Exception("HTTP " + line);
+                        }
+
+                        sw.Start();
+                        var buf = new byte[16384];
+                        long total = 0;
+                        double firstAt = 0, lastAt = 0;
+                        while (total < cap)
+                        {
+                            int n;
+                            try { n = ssl.Read(buf, 0, (int)Math.Min(buf.Length, cap - total)); }
+                            catch (IOException) { break; }
+                            if (n <= 0) break;
+                            if (total == 0) firstAt = sw.Elapsed.TotalMilliseconds;
+                            total += n;
+                            lastAt = sw.Elapsed.TotalMilliseconds;
+                        }
+
+                        if (total < 16384) throw new Exception("样本过小 " + total + "B");
+                        double ms = Math.Max(1, lastAt - firstAt);
+                        pr.SpeedKbps = total / 1024.0 / (ms / 1000.0);
+                        pr.SpeedErr = "";
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                pr.SpeedKbps = 0;
+                pr.SpeedErr = ex.Message;
+            }
+        }
+
+        // 综合分：分数按 (1-w) 权重，1MB 下载耗时按 w 权重（KB/s → ms）
+        private static double EffectiveScore(ProbeResult pr, double w)
+        {
+            double baseScore = pr.TlsMs + pr.TtfbMs;
+            if (pr.SpeedKbps <= 0) return baseScore;
+            double dl = 1024.0 / pr.SpeedKbps * 1000.0;
+            return baseScore * (1 - w) + dl * w;
         }
 
         private static async Task<ProbeResult> ProbeOne(Config cfg, Candidate cand, int round)
@@ -477,7 +670,7 @@ namespace CfipClient
                 {
                     sw.Start();
                     var ar = sock.BeginConnect(cand.Ip, cand.Port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(cfg.Int("connectTimeoutMs", 2000)))
+                    if (!ar.AsyncWaitHandle.WaitOne(cfg.Int("connectTimeoutMs", 1200)))
                         throw new TimeoutException("TCP 连接超时");
                     sock.EndConnect(ar);
                     res.ConnectMs = sw.Elapsed.TotalMilliseconds;
@@ -1246,7 +1439,8 @@ namespace CfipClient
             sb.AppendLine("publish=" + r.PublishState);
             foreach (var pr in r.Top)
                 sb.AppendLine("row=" + pr.Cand.Ip + "\t" + pr.Cand.Country + "\t" + pr.ConnectMs.ToString("0") +
-                              "\t" + pr.TlsMs.ToString("0") + "\t" + pr.TtfbMs.ToString("0") + "\t" + pr.Score.ToString("0"));
+                              "\t" + pr.TlsMs.ToString("0") + "\t" + pr.TtfbMs.ToString("0") + "\t" + pr.Score.ToString("0") +
+                              "\t" + (pr.SpeedKbps > 0 ? pr.SpeedKbps.ToString("0") : ""));
             File.WriteAllText(Path(), sb.ToString(), new UTF8Encoding(false));
         }
     }
@@ -2430,6 +2624,7 @@ namespace CfipClient
             _grid.Columns.Add("conn", "连接 ms");
             _grid.Columns.Add("tls", "TLS ms");
             _grid.Columns.Add("ttfb", "TTFB ms");
+            _grid.Columns.Add("speed", "速度 KB/s");
             _grid.Columns.Add("score", "分数");
             _grid.Columns["idx"].FillWeight = 6;
             _grid.Columns["ip"].FillWeight = 30;
@@ -2437,7 +2632,8 @@ namespace CfipClient
             _grid.Columns["conn"].FillWeight = 14;
             _grid.Columns["tls"].FillWeight = 13;
             _grid.Columns["ttfb"].FillWeight = 14;
-            _grid.Columns["score"].FillWeight = 11;
+            _grid.Columns["speed"].FillWeight = 12;
+            _grid.Columns["score"].FillWeight = 10;
             _grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 249, 251);
             foreach (DataGridViewColumn col in _grid.Columns)
             {
@@ -2843,7 +3039,7 @@ namespace CfipClient
                     if (line.StartsWith("row=", StringComparison.Ordinal))
                     {
                         var p = line.Substring(4).Split('\t');
-                        if (p.Length == 6) rows.Add(p);
+                        if (p.Length >= 6) rows.Add(p);
                         continue;
                     }
                     int eq = line.IndexOf('=');
@@ -2853,7 +3049,7 @@ namespace CfipClient
 
                 _grid.Rows.Clear();
                 int i = 1;
-                foreach (var p in rows) _grid.Rows.Add(i++, p[0], p[1], p[2], p[3], p[4], p[5]);
+                foreach (var p in rows) _grid.Rows.Add(i++, p[0], p[1], p[2], p[3], p[4], p.Length > 6 ? p[6] : "", p[5]);
 
                 string bestIp, bestScore, hostsIp, cand, r1, r2, pub, when, okStr, errStr;
                 kv.TryGetValue("best", out bestIp);
@@ -2975,7 +3171,9 @@ namespace CfipClient
             foreach (var pr in r.Top)
             {
                 _grid.Rows.Add(i++, pr.Cand.Ip, pr.Cand.Country,
-                    pr.ConnectMs.ToString("0"), pr.TlsMs.ToString("0"), pr.TtfbMs.ToString("0"), pr.Score.ToString("0"));
+                    pr.ConnectMs.ToString("0"), pr.TlsMs.ToString("0"), pr.TtfbMs.ToString("0"),
+                    pr.SpeedKbps > 0 ? pr.SpeedKbps.ToString("0") : "",
+                    pr.Score.ToString("0"));
             }
             _lblState.Text = r.Success ? "状态: 正常" : "状态: 失败 - " + r.Error;
             _lblState.ForeColor = r.Success ? Color.FromArgb(20, 130, 60) : Color.Firebrick;
@@ -4257,7 +4455,7 @@ namespace CfipClient
             AddInlineMixed(table,
                 new string[] { "检测并发", "复测并发", "定时（分钟）" },
                 new string[] { "concurrency", "round2Concurrency", "intervalMinutes" },
-                new string[] { _cfg.Str("concurrency", "32"), _cfg.Str("round2Concurrency", "32"), _cfg.Str("intervalMinutes", "60") },
+                new string[] { _cfg.Str("concurrency", "8"), _cfg.Str("round2Concurrency", "8"), _cfg.Str("intervalMinutes", "60") },
                 new int[] { 64, 64, 64 },
                 new string[] { "写 hosts", "校验 hosts" },
                 new string[] { "hostsEnabled", "hostsVerify" });

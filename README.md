@@ -116,8 +116,13 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `sourceUrls` | jsDelivr\|gh.ifeng369.top\|raw | CF IP 列表源，`|` 分隔依次回退 |
 | `probeHost` / `probePath` | best-cf-ip.ifeng369.top / /cdn-cgi/trace | 探测目标 |
 | `githubCheckPath` | https://api.github.com/rate_limit | 第二轮 GitHub 校验路径（403 会被剔除） |
-| `concurrency` / `round2Concurrency` | 32 / 32 | 两轮并发 |
+| `concurrency` / `round2Concurrency` | 8 / 8 | 两轮探测并发（固定值，不自适应） |
+| `round2Top` | 50 | 第二轮只复测第一轮最优的前 N 个（0 = 全部） |
 | `minPass` | 15 | 最少通过数 |
+| `probeSamples` | 1 | 第二轮每个 IP 采样次数（TLS 取最小值、TTFB 取中位数，成功过半才算通过） |
+| `adaptiveConcurrency` | false | 并发自适应：失败率高于 25% 自动降并发，低于 5% 再逐步加回 |
+| `speedTestEnabled` / `speedTestPath` | true / raw.githubusercontent.com/torvalds/linux/master/kernel/sched/core.c | 吞吐测速开关与下载样本地址（经 Worker 代理下载） |
+| `speedCapBytes` / `speedTop` / `speedConcurrency` | 262144 / 30 / 4 | 每个 IP 最多下载字节、测速 IP 个数、测速并发 |
 | `intervalMinutes` | 60 | 定时检测间隔 |
 | `runOnStart` | false | 启动是否立刻跑一轮 |
 | `repoOwner` / `repoName` / `repoPath` | ifeng369 / best-cf-ip / best-cf-ip.txt | 发布目标 |
