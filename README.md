@@ -137,6 +137,8 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `githubProxyPort` | 8080 | pac 模式的 CONNECT 代理与 PAC 端口 |
 | `githubProxyDomains` | 14 个域名 | 勾选走代理的域名，用竖线分隔，未列出的走直连 |
 | `githubWebProxySystemProxy` | true | pac 模式是否自动设置 Windows 系统代理（AutoConfigURL） |
+| `githubSystemProxyMode` | pac | 系统代理方式：`pac`（PAC 脚本按域名分流）/ `fixed`（固定代理 127.0.0.1:8080，全部走本地代理） |
+| `githubChainProxy` | 空 | 链式代理 `host:port`：代理名单外的域名转发给它，留空则直连 |
 | `githubWebProxyUpstream` | https://gh.ifeng369.top | Worker 上游 |
 | `logKeepDays` | 14 | 日志保留天数 |
 
