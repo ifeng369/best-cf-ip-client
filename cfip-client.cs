@@ -1697,7 +1697,14 @@ namespace CfipClient
                 _proxyAccept.Start();
 
                 if (!_hostsMode && cfg.Bool("githubWebProxySystemProxy", true))
+                {
                     _sysProxySet = SystemProxy.Apply(cfg, log);
+                }
+                else
+                {
+                    SystemProxy.ClearIfOurs(cfg, log);
+                    _sysProxySet = false;
+                }
 
                 if (GitProxySetup.Enabled(cfg)) GitProxySetup.Enable(cfg, log);
 
@@ -2720,15 +2727,36 @@ namespace CfipClient
             {
                 using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath, true))
                 {
-                    if (k != null) k.DeleteValue("AutoConfigURL", false);
+                    if (k != null)
+                    {
+                        k.DeleteValue("AutoConfigURL", false);
+                        var ps = k.GetValue("ProxyServer") as string;
+                        if (ps != null && ps.Trim().StartsWith("127.0.0.1:", StringComparison.OrdinalIgnoreCase))
+                            k.DeleteValue("ProxyServer", false);
+                        k.SetValue("ProxyEnable", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                    }
                 }
                 Notify();
-                log.Write("[webproxy] 系统代理已取消（AutoConfigURL 已删除）");
+                log.Write("[webproxy] 系统代理已取消（AutoConfigURL / 固定代理 已清除）");
             }
             catch (Exception ex)
             {
                 log.Write("[webproxy] 取消系统代理失败: " + ex.Message);
             }
+        }
+
+        // 只清理由本程序设置的代理，避免误删别人的配置
+        public static void ClearIfOurs(Config cfg, Logger log)
+        {
+            try
+            {
+                int port = cfg.Int("githubProxyPort", 8080);
+                bool isOurs = string.Equals(Current().Trim(), "http://127.0.0.1:" + port + "/proxy.pac", StringComparison.OrdinalIgnoreCase)
+                              || string.Equals(ProxyServer().Trim(), "127.0.0.1:" + port, StringComparison.OrdinalIgnoreCase);
+                if (!isOurs) return;
+                Disable(log);
+            }
+            catch { }
         }
     }
 
