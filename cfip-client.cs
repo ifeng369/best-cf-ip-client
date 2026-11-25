@@ -4794,6 +4794,9 @@ namespace CfipClient
 
             _txtToken.UseSystemPasswordChar = true;
             _txtPat.UseSystemPasswordChar = true;
+            _txtAccount.Text = _cfg.Str("cfAccountId", "");
+            bool hasSavedToken = _cfg.CfToken.Length > 0;
+            if (hasSavedToken) _txtToken.Text = "";
 
             var body = new Panel();
             body.Dock = DockStyle.Fill;
@@ -4803,9 +4806,9 @@ namespace CfipClient
             int y = 0;
             AddField(body, ref y, "CF域名", _txtDomain, "例如 example.com，会部署 gh.<域名> 作为代理出口", false);
             AddField(body, ref y, "账号 ID", _txtAccount, "控制台右侧可复制，留空则自动获取", false);
-            AddField(body, ref y, "API Token", _txtToken, "My Profile → API Tokens 新建（Workers Scripts:Edit、Zone:Read、DNS:Edit）", false);
+            AddField(body, ref y, "API Token", _txtToken, hasSavedToken ? "已加密保存，留空则使用已保存的 Token" : "My Profile → API Tokens 新建（Workers Scripts:Edit、Zone:Read、DNS:Edit）", false);
             AddField(body, ref y, "GitHub 仓库", _txtRepo, "可选：owner/name（留空则只做 IP 优选）", false);
-            AddField(body, ref y, "PAT", _txtPat, "可选：上传 IP 列表用的 GitHub Token", false);
+            AddField(body, ref y, "PAT", _txtPat, _cfg.Token.Length > 0 ? "已加密保存，留空则使用已保存的 Token" : "可选：上传 IP 列表用的 GitHub Token", false);
 
             var lblLog = new Label();
             lblLog.Text = "部署进度";
@@ -4828,7 +4831,7 @@ namespace CfipClient
             Controls.Add(bottom);
 
             _lblState.AutoSize = true;
-            _lblState.Text = "填写域名和 API Token 后点「开始部署」";
+            _lblState.Text = hasSavedToken ? "已保存 API Token，填域名后即可部署" : "填写域名和 API Token 后点「开始部署」";
             _lblState.Location = new Point(16, 20);
             bottom.Controls.Add(_lblState);
 
@@ -4921,8 +4924,20 @@ namespace CfipClient
             if (_busy) return;
             var domain = _txtDomain.Text.Trim().TrimEnd('/');
             var token = _txtToken.Text.Trim();
+            var pat = _txtPat.Text.Trim();
+            var typedToken = token.Length > 0;
+            var typedPat = pat.Length > 0;
+            if (token.Length == 0) token = _cfg.CfToken;
+            if (pat.Length == 0) pat = _cfg.Token;
             if (domain.Length == 0) { Fail("先填写 CF域名"); return; }
             if (token.Length == 0) { Fail("先填写 API Token"); return; }
+            // 输入的 Token / PAT 立刻 DPAPI 加密写入 config.ini，部署失败也不会丢
+            try
+            {
+                if (typedToken) _cfg.CfToken = token;
+                if (typedPat) _cfg.Token = pat;
+            }
+            catch { }
 
             _busy = true;
             _btnGo.Enabled = false;
@@ -4932,7 +4947,6 @@ namespace CfipClient
 
             var account = _txtAccount.Text.Trim();
             var repo = _txtRepo.Text.Trim();
-            var pat = _txtPat.Text.Trim();
 
             Task.Factory.StartNew(delegate
             {
