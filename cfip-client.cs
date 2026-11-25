@@ -4793,9 +4793,9 @@ namespace CfipClient
             ClientSize = new Size(620, 640);
             Icon = AppIcon.Load();
 
-            _txtToken.UseSystemPasswordChar = true;
-            _txtPat.UseSystemPasswordChar = true;
-            _txtAccount.Text = _cfg.Str("cfAccountId", "");
+            // Token/PAT 用文本模式，已保存时显示为字面量 * 掩码
+            _txtToken.UseSystemPasswordChar = false;
+            _txtPat.UseSystemPasswordChar = false;
             bool hasSavedToken = _cfg.CfToken.Length > 0;
             bool hasSavedPat = _cfg.Token.Length > 0;
             if (hasSavedToken) _txtToken.Text = FakeMask;
@@ -4806,6 +4806,8 @@ namespace CfipClient
             _txtPat.Enter += delegate { if (_txtPat.Text == FakeMask) _txtPat.SelectAll(); };
             _txtPat.KeyPress += delegate { if (_txtPat.Text == FakeMask) _txtPat.Clear(); };
             _txtPat.Leave += delegate { if (hasSavedPat && _txtPat.Text.Trim().Length == 0) _txtPat.Text = FakeMask; };
+            _txtToken.MouseDown += delegate { if (_txtToken.Text == FakeMask) _txtToken.Clear(); };
+            _txtPat.MouseDown += delegate { if (_txtPat.Text == FakeMask) _txtPat.Clear(); };
 
             var body = new Panel();
             body.Dock = DockStyle.Fill;
