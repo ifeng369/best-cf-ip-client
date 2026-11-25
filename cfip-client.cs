@@ -3489,6 +3489,7 @@ namespace CfipClient
             _btnRun.Enabled = false;
             _btnProbe.Enabled = false;
             _lblState.Text = "状态: 检测中…";
+            _lblState.ForeColor = Color.FromArgb(230, 126, 34);
 
             var onEach = new Action<ProbeResult>(delegate(ProbeResult pr)
             {
