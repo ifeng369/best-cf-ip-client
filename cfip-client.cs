@@ -1827,25 +1827,32 @@ namespace CfipClient
                         string chain = _cfg == null ? "" : _cfg.Str("githubChainProxy", "").Trim();
                         if (chain.Length > 0)
                         {
-                            var part = chain.Split(':');
-                            string chHost = part[0].Trim();
-                            int chPort = 1080;
-                            if (part.Length > 1) { int tmpPort; if (int.TryParse(part[1].Trim(), out tmpPort)) chPort = tmpPort; }
+                            bool socks;
+                            string chHost;
+                            int chPort;
+                            ParseChain(chain, out socks, out chHost, out chPort);
                             var ct = new TcpClient();
                             ct.ReceiveTimeout = 20000;
                             ct.SendTimeout = 20000;
                             ct.Connect(chHost, chPort);
                             var cs = ct.GetStream();
-                            var creq = Encoding.ASCII.GetBytes("CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\n\r\n");
-                            cs.Write(creq, 0, creq.Length);
-                            cs.Flush();
-                            var cresp = ReadHeaders(cs, 8192);
-                            string rline = cresp == null ? "" : Encoding.ASCII.GetString(cresp);
-                            if (rline.IndexOf(" 200") < 0)
+                            if (socks)
                             {
-                                try { ct.Close(); } catch { }
-                                string first = rline.Length > 0 ? rline.Split('\n')[0].Trim() : "无响应";
-                                throw new Exception("链式代理拒绝 CONNECT " + chHost + ":" + chPort + " -> " + host + "  " + first);
+                                Socks5Connect(cs, host, port);
+                            }
+                            else
+                            {
+                                var creq = Encoding.ASCII.GetBytes("CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\n\r\n");
+                                cs.Write(creq, 0, creq.Length);
+                                cs.Flush();
+                                var cresp = ReadHeaders(cs, 8192);
+                                string rline = cresp == null ? "" : Encoding.ASCII.GetString(cresp);
+                                if (rline.IndexOf(" 200") < 0)
+                                {
+                                    try { ct.Close(); } catch { }
+                                    string first = rline.Length > 0 ? rline.Split('\n')[0].Trim() : "无响应";
+                                    throw new Exception("链式代理拒绝 CONNECT " + chHost + ":" + chPort + " -> " + host + "  " + first);
+                                }
                             }
                             logStatus = "CHN";
                             Tunnel(stream, cs);
@@ -2008,6 +2015,76 @@ namespace CfipClient
             }
         }
 
+        private static void ParseChain(string chain, out bool socks, out string host, out int port)
+        {
+            socks = false;
+            string s = (chain ?? "").Trim();
+            int sep = s.IndexOf("://");
+            if (sep > 0)
+            {
+                string scheme = s.Substring(0, sep).ToLowerInvariant();
+                if (scheme.StartsWith("socks")) socks = true;
+                s = s.Substring(sep + 3);
+            }
+            int slash = s.IndexOf('/');
+            if (slash >= 0) s = s.Substring(0, slash);
+            int at = s.LastIndexOf('@');
+            if (at >= 0) s = s.Substring(at + 1);
+            host = s.Trim();
+            port = socks ? 1080 : 8080;
+            int colon = s.LastIndexOf(':');
+            if (colon > 0 && s.IndexOf(']') < colon)
+            {
+                string p = s.Substring(colon + 1).Trim();
+                int tmp;
+                if (int.TryParse(p, out tmp) && tmp > 0 && tmp < 65536) port = tmp;
+                host = s.Substring(0, colon).Trim().Trim('[', ']');
+            }
+        }
+
+        private static void Socks5Connect(NetworkStream s, string host, int port)
+        {
+            s.Write(new byte[] { 5, 1, 0 }, 0, 3);
+            s.Flush();
+            var buf = new byte[2];
+            ReadFull(s, buf, 2);
+            if (buf[0] != 5 || buf[1] != 0) throw new Exception("SOCKS5 协商失败（方法=" + buf[1] + "，可能需要账号密码）");
+            var hostBytes = Encoding.ASCII.GetBytes(host);
+            var req = new byte[7 + hostBytes.Length];
+            req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3;
+            req[4] = (byte)hostBytes.Length;
+            Buffer.BlockCopy(hostBytes, 0, req, 5, hostBytes.Length);
+            req[5 + hostBytes.Length] = (byte)(port >> 8);
+            req[6 + hostBytes.Length] = (byte)(port & 0xFF);
+            s.Write(req, 0, req.Length);
+            s.Flush();
+            var rep = new byte[4];
+            ReadFull(s, rep, 4);
+            if (rep[0] != 5 || rep[1] != 0) throw new Exception("SOCKS5 连接被拒绝（code=" + rep[1] + "）");
+            int skip;
+            if (rep[3] == 1) skip = 4 + 2;
+            else if (rep[3] == 4) skip = 16 + 2;
+            else
+            {
+                var lenb = new byte[1];
+                ReadFull(s, lenb, 1);
+                skip = lenb[0] + 2;
+            }
+            var rest = new byte[skip];
+            ReadFull(s, rest, skip);
+        }
+
+        private static void ReadFull(Stream s, byte[] buf, int count)
+        {
+            int got = 0;
+            while (got < count)
+            {
+                int n = s.Read(buf, got, count - got);
+                if (n <= 0) throw new Exception("连接提前关闭（期望 " + count + " 字节，收到 " + got + "）");
+                got += n;
+            }
+        }
+
         private static void Tunnel(Stream a, Stream b)
         {
             var t = new Thread(delegate ()
@@ -2045,8 +2122,10 @@ namespace CfipClient
         private static string PacText()
         {
             var sb = new StringBuilder();
+            bool chainAll = _cfg != null && _cfg.Str("githubChainProxy", "").Trim().Length > 0;
             sb.AppendLine("function FindProxyForURL(url, host) {");
             sb.AppendLine("  var h = host.toLowerCase();");
+            sb.AppendLine("  if (h == \"localhost\" || h == \"127.0.0.1\" || h == \"::1\") return \"DIRECT\";");
             var active = ActiveDomains(_cfg);
             sb.Append("  var names = [");
             for (int i = 0; i < active.Count; i++)
@@ -2060,6 +2139,12 @@ namespace CfipClient
             sb.AppendLine("  }");
             sb.AppendLine("  return \"DIRECT\";");
             sb.AppendLine("}");
+            if (chainAll)
+            {
+                // 配置了链式代理时，PAC 把全部流量交给本地代理，由它再转给下一级
+                string all = sb.ToString().Replace("  return \"DIRECT\";\r\n}", "  return \"PROXY 127.0.0.1:" + _pacPort + "; DIRECT\";\r\n}").Replace("  return \"DIRECT\";\n}", "  return \"PROXY 127.0.0.1:" + _pacPort + "; DIRECT\";\n}");
+                return all;
+            }
             return sb.ToString();
         }
 
