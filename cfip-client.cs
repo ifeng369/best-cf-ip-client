@@ -2946,6 +2946,7 @@ namespace CfipClient
         private bool _sysProxyYield;
         private bool _reallyExit;
         private int _speedGen;
+        private RunResult _lastResult;
         private Font _boldFont;
 
         public MainForm(Config cfg, Logger log)
@@ -3249,6 +3250,7 @@ namespace CfipClient
         {
             if (_reallyExit)
             {
+                try { if (_lastResult != null) StateStore.Save(_lastResult); } catch { }
                 try { GitHubWebProxy.Stop(_cfg, _log); } catch { }
                 return;
             }
@@ -3668,6 +3670,7 @@ namespace CfipClient
         }
         private void ApplyResult(RunResult r)
         {
+            _lastResult = r;
             _busy = false;
             _btnRun.Enabled = true;
             _btnProbe.Enabled = true;
@@ -3733,7 +3736,12 @@ namespace CfipClient
                                     break;
                                 }
                             }
+                            for (int t = 0; t < r.Top.Count; t++)
+                            {
+                                if (r.Top[t].Cand.Ip == ip) { r.Top[t].SpeedKbps = pr.SpeedKbps; break; }
+                            }
                             _lblState.Text = "状态: 测速中 " + n + "/" + total;
+                            if (n % 10 == 0) { try { StateStore.Save(r); } catch { } }
                         });
                     }).GetAwaiter().GetResult();
                 }
