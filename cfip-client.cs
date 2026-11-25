@@ -3553,7 +3553,7 @@ namespace CfipClient
                 kv.TryGetValue("r1", out r1);
                 kv.TryGetValue("r2", out r2);
                 kv.TryGetValue("publish", out pub);
-                _lblInfo.Text = "上次: 候选 " + (cand ?? "0") + " / 一轮 " + (r1 ?? "0") + " / 二轮 " + (r2 ?? "0") + " / 发布 " + (pub ?? "-");
+                _lblInfo.Text = "上次: 候选 " + (cand ?? "0") + " / 一轮 " + (r1 ?? "0") + " / 二轮 " + (r2 ?? "0") + " / 发布 " + PubText(pub ?? "");
 
                 kv.TryGetValue("time", out when);
                 kv.TryGetValue("success", out okStr);
@@ -3653,6 +3653,19 @@ namespace CfipClient
             _lblIp.Text = t.Substring(0, k) + "hosts: " + ip;
         }
 
+        private static string PubText(string st)
+        {
+            switch (st)
+            {
+                case "pushed": return "已推送";
+                case "unchanged": return "列表未变";
+                case "skipped": return "未发布";
+                case "wait-speed": return "等待测速";
+                case "failed": return "失败";
+                case "": return "-";
+                default: return st;
+            }
+        }
         private void ApplyResult(RunResult r)
         {
             _busy = false;
@@ -3672,7 +3685,7 @@ namespace CfipClient
             _lblIp.Text = "当前最优: " + (r.BestIp.Length > 0 ? r.BestIp + "（TLS " + r.BestScore.ToString("0") + " ms）" : "-") +
                           "    hosts: " + (r.HostsIp.Length > 0 ? r.HostsIp : "-");
             _lblInfo.Text = "候选 " + r.Candidates + " / 一轮 " + r.Round1Pass + " / 二轮 " + r.Round2Pass +
-                            " / 发布 " + (r.PublishState.Length > 0 ? r.PublishState : "-");
+                             " / 发布 " + PubText(r.PublishState);
             UpdateNextLabel();
             SaveState(r);
             MarkHostsRows();
@@ -3680,15 +3693,7 @@ namespace CfipClient
 
             if (!Visible)
             {
-                if (r.Success)
-                {
-                    var pub = r.PublishState == "pushed" ? "已推送" : (r.PublishState == "unchanged" ? "列表未变" : r.PublishState);
-                    ShowBalloon("检测完成", r.BestIp + " 可用 " + r.Top.Count + " 个，" + pub + "；下次 " + _nextRun.ToString("HH:mm"), ToolTipIcon.Info);
-                }
-                else
-                {
-                    ShowBalloon("检测失败", r.Error, ToolTipIcon.Warning);
-                }
+                // 通知气泡已按用户要求关闭：结果只在主界面与日志里体现
             }
 
             StartSpeedTest(r);
