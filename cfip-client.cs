@@ -187,9 +187,8 @@ namespace CfipClient
             d["logKeepDays"] = "14";
             d["githubWebProxy"] = "false";
             d["githubWebProxyPort"] = "443";
-            d["githubWebProxyMode"] = "pac";
+            d["githubWebProxyMode"] = "proxy";
             d["githubWebProxySystemProxy"] = "true";
-            d["githubSystemProxyMode"] = "pac";
             d["githubChainProxy"] = "";
             d["githubChainBreaker"] = "true";
             d["githubChainBreakerFails"] = "2";
@@ -840,7 +839,7 @@ namespace CfipClient
 
     internal static class HttpClientFactory
     {
-        // 系统代理（含 PAC）不参与，强制直连
+        // 系统代理不参与，强制直连
         public static HttpClient CreateNoProxy(string token)
         {
             return Create(token, true);
@@ -1540,7 +1539,11 @@ namespace CfipClient
             "media.githubusercontent.com",
             "user-images.githubusercontent.com",
             "private-user-images.githubusercontent.com",
-            "github.githubassets.com"
+            "github.githubassets.com",
+            "alive.github.com",
+            "collector.github.com",
+            "api.individual.githubcopilot.com",
+            "exp.individual.githubcopilot.com"
         };
 
         public static string[] Known { get { return (string[])KnownDomains.Clone(); } }
@@ -1573,7 +1576,7 @@ namespace CfipClient
         private static Thread _proxyAccept;
         private static bool _hostsMode;
         private static bool _sysProxySet;
-        private static int _pacPort;
+        private static int _proxyPort;
         private static X509Certificate2 _leaf;
         private static Config _cfg;
         private static Logger _log;
@@ -1610,14 +1613,10 @@ namespace CfipClient
 
         public static string Mode(Config cfg)
         {
-            var m = (cfg.Str("githubWebProxyMode", "pac") ?? "").Trim().ToLowerInvariant();
-            if (m != "hosts" && m != "both") m = "pac";
+            var m = (cfg.Str("githubWebProxyMode", "proxy") ?? "").Trim().ToLowerInvariant();
+            if (m != "hosts" && m != "both") m = "proxy";
             return m;
         }
-
-        public static int PacPort(Config cfg) { return cfg.Int("githubProxyPort", 8080); }
-
-        public static string PacUrl(Config cfg) { return "http://127.0.0.1:" + PacPort(cfg) + "/proxy.pac"; }
 
         public static bool Start(Config cfg, Logger log)
         {
@@ -1635,8 +1634,8 @@ namespace CfipClient
                     _listener = new TcpListener(IPAddress.Loopback, port);
                     _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                     _listener.Start(100);
-                    _pacPort = PacPort(cfg);
-                    _proxyListener = new TcpListener(IPAddress.Loopback, _pacPort);
+                    _proxyPort = cfg.Int("githubProxyPort", 8080);
+                    _proxyListener = new TcpListener(IPAddress.Loopback, _proxyPort);
                     _proxyListener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                     _proxyListener.Start(100);
                     _running = true;
@@ -1653,7 +1652,7 @@ namespace CfipClient
                     return false;
                 }
 
-                _hostsMode = Mode(cfg) != "pac";
+                _hostsMode = Mode(cfg) != "proxy";
                 if (_hostsMode)
                 {
                     var lines = new List<string>();
@@ -1710,7 +1709,7 @@ namespace CfipClient
                 if (GitProxySetup.Enabled(cfg)) GitProxySetup.Enable(cfg, log);
 
                 log.Write("[webproxy] 已启动 127.0.0.1:" + cfg.Int("githubWebProxyPort", 443) +
-                          "（模式 " + Mode(cfg) + "，PAC " + PacUrl(cfg) + "）-> " + Upstream(cfg));
+                          "（模式 " + Mode(cfg) + "，系统代理 127.0.0.1:" + _proxyPort + "）-> " + Upstream(cfg));
                 return true;
             }
         }
@@ -1761,7 +1760,8 @@ namespace CfipClient
             {
                 if (cfg == null || string.IsNullOrEmpty(host)) return;
                 if (!cfg.Bool("githubChainBreaker", true)) return;
-                bool bad = status == "ERR" || status == "429" || status == "502" || status == "503";
+                // 只有 429 与真正的连接类错误算失败证据；上游超时、浏览器主动断开、5xx 都不算
+                bool bad = status == "ERR" || status == "429";
                 if (!bad)
                 {
                     int prev;
@@ -1897,24 +1897,29 @@ namespace CfipClient
                     logMethod = parts[0];
                     logTarget = parts[1];
 
-                    if (logMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
-                        logTarget.IndexOf("/proxy.pac", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        logHost = "pac";
-                        var body = Encoding.UTF8.GetBytes(PacText());
-                        var head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: " +
-                                   body.Length + "\r\nConnection: close\r\n\r\n";
-                        var hb = Encoding.ASCII.GetBytes(head);
-                        stream.Write(hb, 0, hb.Length);
-                        stream.Write(body, 0, body.Length);
-                        stream.Flush();
-                        logStatus = "200";
-                        logBytes = body.Length;
-                        return;
-                    }
-
                     if (!logMethod.Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
                     {
+                        // 固定系统代理时普通 HTTP 请求也会进到这里：原样转给链式代理
+                        string httpChain = _cfg == null ? "" : _cfg.Str("githubChainProxy", "").Trim();
+                        bool chSocks;
+                        string chHost;
+                        int chPort;
+                        ParseChain(httpChain, out chSocks, out chHost, out chPort);
+                        if (httpChain.Length > 0 && !chSocks)
+                        {
+                            logHost = HostOfTarget(logTarget);
+                            var hc = new TcpClient();
+                            hc.ReceiveTimeout = 30000;
+                            hc.SendTimeout = 30000;
+                            hc.Connect(chHost, chPort);
+                            var hs = hc.GetStream();
+                            hs.Write(headBytes, 0, headBytes.Length);
+                            hs.Flush();
+                            logStatus = "CHN";
+                            logBytes += Tunnel(stream, hs);
+                            try { hc.Close(); } catch { }
+                            return;
+                        }
                         var bad = Encoding.ASCII.GetBytes("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         stream.Write(bad, 0, bad.Length);
                         stream.Flush();
@@ -2019,7 +2024,7 @@ namespace CfipClient
             }
             catch (Exception ex)
             {
-                logStatus = "ERR";
+                logStatus = Classify(ex);
                 FailLog(ex, logHost, logTarget);
             }
             finally
@@ -2030,6 +2035,24 @@ namespace CfipClient
                 if (logStatus != "TUN" && logStatus != "CHN" && logStatus != "BRK")
                     BreakerNote(_cfg, logHost, logStatus);
             }
+        }
+
+        // 区分「超时/客户端主动断开」与真正的连接失败：前者不能当熔断证据
+        private static string Classify(Exception ex)
+        {
+            bool abort = false;
+            for (var e = ex; e != null; e = e.InnerException)
+            {
+                var se = e as System.Net.Sockets.SocketException;
+                if (se != null)
+                {
+                    if (se.SocketErrorCode == SocketError.TimedOut) return "TIMEOUT";
+                    if (se.SocketErrorCode == SocketError.ConnectionAborted ||
+                        se.SocketErrorCode == SocketError.ConnectionReset) abort = true;
+                }
+                if (e is TimeoutException) return "TIMEOUT";
+            }
+            return abort ? "ABORT" : "ERR";
         }
 
         private static void FailLog(Exception ex, string logHost, string logTarget)
@@ -2138,10 +2161,24 @@ namespace CfipClient
                     var resHeadText = Encoding.ASCII.GetString(resHeadBytes);
                     var stm = Regex.Match(resHeadText, "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
                     if (stm.Success) logStatus = stm.Groups["c"].Value;
+                    if (logStatus == "101")
+                    {
+                        // WebSocket 握手成功：头部原样回传（必须保留 Upgrade/Connection），之后双向直通
+                        if (_log != null) _log.Write("[webproxy][dbg] websocket 已升级 target=" + target);
+                        ssl.Write(resHeadBytes, 0, resHeadBytes.Length);
+                        ssl.Flush();
+                        Tunnel(ssl, ns);
+                        return;
+                    }
+                    if (_log != null && forward.ToString().IndexOf("Upgrade: websocket", StringComparison.OrdinalIgnoreCase) >= 0)
+                        _log.Write("[webproxy] websocket 升级失败 " + logStatus + "  target=" + target);
                     var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
                     ssl.Write(resOut, 0, resOut.Length);
                     ssl.Flush();
 
+                    int code;
+                    bool wantBody = int.TryParse(logStatus, out code) && (code >= 500 || code == 429);
+                    var snip = new StringBuilder();
                     var buf = new byte[65536];
                     int n2;
                     while ((n2 = ns.Read(buf, 0, buf.Length)) > 0)
@@ -2150,7 +2187,22 @@ namespace CfipClient
                         ssl.Flush();
                         logBytes += n2;
                         Interlocked.Add(ref TotalBytes, n2);
+                        if (wantBody && snip.Length < 200)
+                        {
+                            for (int i = 0; i < n2 && snip.Length < 200; i++)
+                            {
+                                char ch = (char)buf[i];
+                                if (ch == '\r' || ch == '\n' || ch == '\t')
+                                {
+                                    if (snip.Length > 0 && snip[snip.Length - 1] != ' ') snip.Append(' ');
+                                }
+                                else if (ch >= 0x20 && ch < 0x7F) snip.Append(ch);
+                                else if (ch >= 0x80) snip.Append('?');
+                            }
+                        }
                     }
+                    if (wantBody && snip.Length > 0 && _log != null)
+                        _log.Write("[webproxy] " + logStatus + " 响应体: " + snip.ToString().Trim() + "  target=" + target);
                 }
             }
         }
@@ -2180,6 +2232,19 @@ namespace CfipClient
                 if (int.TryParse(p, out tmp) && tmp > 0 && tmp < 65536) port = tmp;
                 host = s.Substring(0, colon).Trim().Trim('[', ']');
             }
+        }
+
+        // 从绝对 URI（http://host:port/path）里取 host:port，仅用于日志
+        private static string HostOfTarget(string target)
+        {
+            int i = target.IndexOf("://");
+            if (i < 0) return target;
+            int s = i + 3;
+            int e = target.IndexOfAny(new[] { '/', '?', '#' }, s);
+            string h = e < 0 ? target.Substring(s) : target.Substring(s, e - s);
+            int at = h.LastIndexOf('@');
+            if (at >= 0) h = h.Substring(at + 1);
+            return h;
         }
 
         private static void Socks5Connect(NetworkStream s, string host, int port)
@@ -2260,35 +2325,6 @@ namespace CfipClient
             catch { }
             finally { try { a.Close(); } catch { } }
             return totalOut;
-        }
-
-        private static string PacText()
-        {
-            var sb = new StringBuilder();
-            bool chainAll = _cfg != null && _cfg.Str("githubChainProxy", "").Trim().Length > 0;
-            sb.AppendLine("function FindProxyForURL(url, host) {");
-            sb.AppendLine("  var h = host.toLowerCase();");
-            sb.AppendLine("  if (h == \"localhost\" || h == \"127.0.0.1\" || h == \"::1\") return \"DIRECT\";");
-            var active = ActiveDomains(_cfg);
-            sb.Append("  var names = [");
-            for (int i = 0; i < active.Count; i++)
-            {
-                if (i > 0) sb.Append(", ");
-                sb.Append('"').Append(active[i]).Append('"');
-            }
-            sb.AppendLine("];");
-            sb.AppendLine("  for (var i = 0; i < names.length; i++) {");
-            sb.AppendLine("    if (h == names[i]) return \"PROXY 127.0.0.1:" + _pacPort + "; DIRECT\";");
-            sb.AppendLine("  }");
-            sb.AppendLine("  return \"DIRECT\";");
-            sb.AppendLine("}");
-            if (chainAll)
-            {
-                // 配置了链式代理时，PAC 把全部流量交给本地代理，由它再转给下一级
-                string all = sb.ToString().Replace("  return \"DIRECT\";\r\n}", "  return \"PROXY 127.0.0.1:" + _pacPort + "; DIRECT\";\r\n}").Replace("  return \"DIRECT\";\n}", "  return \"PROXY 127.0.0.1:" + _pacPort + "; DIRECT\";\n}");
-                return all;
-            }
-            return sb.ToString();
         }
 
         private static void Handle(object state)
@@ -2398,6 +2434,14 @@ namespace CfipClient
                                 if (dbg.Length > 700) dbg = dbg.Substring(0, 700);
                                 _log.Write("[webproxy][dbg] 403 上游请求头: " + dbg);
                             }
+                            if (logStatus == "101")
+                            {
+                                // WebSocket 握手成功：头部原样回传，之后双向直通
+                                ssl.Write(resHeadBytes, 0, resHeadBytes.Length);
+                                ssl.Flush();
+                                Tunnel(ssl, ns);
+                                return;
+                            }
                             var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
                             ssl.Write(resOut, 0, resOut.Length);
                             ssl.Flush();
@@ -2419,7 +2463,7 @@ namespace CfipClient
             }
             catch (Exception ex)
             {
-                logStatus = "ERR";
+                logStatus = Classify(ex);
                 try
                 {
                     if (_log != null)
@@ -2581,7 +2625,7 @@ namespace CfipClient
         }
     }
 
-    /// <summary>Windows 系统代理（PAC）：写 HKCU Internet Settings 的 AutoConfigURL。</summary>
+    /// <summary>Windows 系统代理（固定代理）：写 HKCU Internet Settings 的 ProxyServer + ProxyEnable。</summary>
     internal static class SystemProxy
     {
         private const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -2615,11 +2659,6 @@ namespace CfipClient
             catch { return ""; }
         }
 
-        public static bool IsPacUrl(string url)
-        {
-            return url.Length > 0 && string.Equals(Current(), url, StringComparison.OrdinalIgnoreCase);
-        }
-
         // 读取当前 ProxyEnable（0=未启用固定代理）
         public static int ProxyEnableValue()
         {
@@ -2636,60 +2675,10 @@ namespace CfipClient
             catch { return -1; }
         }
 
-        // 系统代理是否被别的程序改掉了（AutoConfigURL 不是我们的 PAC，或固定代理被打开）
-        public static bool Hijacked(int pacPort)
-        {
-            string expected = "http://127.0.0.1:" + pacPort + "/proxy.pac";
-            string cur = Current();
-            bool pacOk = string.Equals(cur, expected, StringComparison.OrdinalIgnoreCase);
-            bool enableOff = ProxyEnableValue() == 0;
-            return !(pacOk && enableOff);
-        }
-
-        // 被抢占后重新指向我们的 PAC
-        // 系统代理是否已被完全释放（没有 PAC，也没开固定代理）
+        // 系统代理是否已被完全释放
         public static bool Cleared()
         {
             return Current().Trim().Length == 0 && ProxyEnableValue() == 0;
-        }
-
-        public static void Ensure(Config cfg, Logger log)
-        {
-            try
-            {
-                int port = cfg.Int("githubProxyPort", 8080);
-                if (!Hijacked(port)) return;
-                string before = Current();
-                int pe = ProxyEnableValue();
-                if (Enable(port, log))
-                {
-                    log.Write("[webproxy] 系统代理被其它程序修改（AutoConfigURL=\"" + before + "\" ProxyEnable=" + pe +
-                              "），已重新指向 PAC http://127.0.0.1:" + port + "/proxy.pac");
-                }
-            }
-            catch (Exception ex) { log.Write("[webproxy] 恢复系统代理失败: " + ex.Message); }
-        }
-
-        public static bool Enable(int pacPort, Logger log)
-        {
-            try
-            {
-                var url = "http://127.0.0.1:" + pacPort + "/proxy.pac";
-                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath, true))
-                {
-                    if (k == null) return false;
-                    k.SetValue("AutoConfigURL", url, Microsoft.Win32.RegistryValueKind.String);
-                    k.SetValue("ProxyEnable", 0, Microsoft.Win32.RegistryValueKind.DWord);
-                }
-                Notify();
-                log.Write("[webproxy] 系统代理已指向 PAC " + url);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                log.Write("[webproxy] 设置系统代理失败: " + ex.Message);
-                return false;
-            }
         }
 
         public static string ProxyServer()
@@ -2706,7 +2695,7 @@ namespace CfipClient
             catch { return ""; }
         }
 
-        // 固定代理模式：清掉 PAC，ProxyServer 指向本地 8080，全部流量都走这里
+        // 固定代理：清掉 PAC，ProxyServer 指向本地 8080，全部流量都走这里
         public static bool EnableFixed(int proxyPort, Logger log)
         {
             try
@@ -2727,30 +2716,18 @@ namespace CfipClient
             catch (Exception ex) { log.Write("[webproxy] 设置固定代理失败: " + ex.Message); return false; }
         }
 
-        public static bool FixedMode(Config cfg)
-        {
-            return string.Equals(cfg.Str("githubSystemProxyMode", "pac"), "fixed", StringComparison.OrdinalIgnoreCase);
-        }
-
         // 当前系统代理是否已经是我们想要的设置
         public static bool Match(Config cfg)
         {
             int port = cfg.Int("githubProxyPort", 8080);
-            if (FixedMode(cfg))
-            {
-                return ProxyEnableValue() == 1 &&
-                       string.Equals(ProxyServer().Trim(), "127.0.0.1:" + port, StringComparison.OrdinalIgnoreCase) &&
-                       Current().Trim().Length == 0;
-            }
-            return string.Equals(Current(), "http://127.0.0.1:" + port + "/proxy.pac", StringComparison.OrdinalIgnoreCase) &&
-                   ProxyEnableValue() == 0;
+            return ProxyEnableValue() == 1 &&
+                   string.Equals(ProxyServer().Trim(), "127.0.0.1:" + port, StringComparison.OrdinalIgnoreCase) &&
+                   Current().Trim().Length == 0;
         }
 
-        // 按配置设置系统代理（pac 或 fixed）
         public static bool Apply(Config cfg, Logger log)
         {
-            int port = cfg.Int("githubProxyPort", 8080);
-            return FixedMode(cfg) ? EnableFixed(port, log) : Enable(port, log);
+            return EnableFixed(cfg.Int("githubProxyPort", 8080), log);
         }
 
         public static void Disable(Logger log)
@@ -3342,18 +3319,16 @@ namespace CfipClient
             PumpProxyLog();
             UpdateProxyStat();
             if (GitHubWebProxy.IsRunning && _cfg.Bool("githubWebProxySystemProxy", true))
-            if (GitHubWebProxy.IsRunning && _cfg.Bool("githubWebProxySystemProxy", true))
             {
                 _sysProxyTick++;
                 if (_sysProxyTick % 10 == 0)
                 {
-                    int pacPort = _cfg.Int("githubProxyPort", 8080);
                     if (!_sysProxyYield)
                     {
                         if (!SystemProxy.Match(_cfg))
                         {
                             _sysProxyYield = true;
-                            _log.Write("[webproxy] 系统代理已被其它程序接管（AutoConfigURL=\"" + SystemProxy.Current() + "\"），先让行，等它释放后再恢复");
+                            _log.Write("[webproxy] 系统代理已被其它程序接管（ProxyServer=\"" + SystemProxy.ProxyServer() + "\"），先让行，等它释放后再恢复");
                         }
                     }
                     else if (SystemProxy.Cleared())
@@ -3361,7 +3336,7 @@ namespace CfipClient
                         if (SystemProxy.Apply(_cfg, _log))
                         {
                             _sysProxyYield = false;
-                            _log.Write("[webproxy] 其它程序已释放系统代理，已恢复 PAC http://127.0.0.1:" + pacPort + "/proxy.pac");
+                            _log.Write("[webproxy] 其它程序已释放系统代理，已恢复 127.0.0.1:" + _cfg.Int("githubProxyPort", 8080));
                         }
                     }
                 }
@@ -4811,7 +4786,7 @@ namespace CfipClient
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            StartPosition = FormStartPosition.CenterScreen;
+            StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96F, 96F);
             ClientSize = new Size(620, 640);
@@ -4841,9 +4816,9 @@ namespace CfipClient
             int y = 0;
             AddField(body, ref y, "CF域名", _txtDomain, "例如 example.com，会部署 gh.<域名> 作为代理出口", false);
             AddField(body, ref y, "账号 ID", _txtAccount, "控制台右侧可复制，留空则自动获取", false);
-            AddField(body, ref y, "API Token", _txtToken, hasSavedToken ? "已加密保存（* 为掩码），清空或修改即替换" : "My Profile → API Tokens 新建（Workers Scripts:Edit、Zone:Read、DNS:Edit）", false);
+            AddField(body, ref y, "API Token", _txtToken, hasSavedToken ? "已加密保存" : "My Profile → API Tokens 新建（Workers Scripts:Edit、Zone:Read、DNS:Edit）", false);
             AddField(body, ref y, "GitHub 仓库", _txtRepo, "可选：owner/name（留空则只做 IP 优选）", false);
-            AddField(body, ref y, "PAT", _txtPat, _cfg.Token.Length > 0 ? "已加密保存（* 为掩码），清空或修改即替换" : "可选：上传 IP 列表用的 GitHub Token", false);
+            AddField(body, ref y, "PAT", _txtPat, _cfg.Token.Length > 0 ? "已加密保存" : "可选：上传 IP 列表用的 GitHub Token", false);
 
             var lblLog = new Label();
             lblLog.Text = "部署进度";
@@ -5053,6 +5028,7 @@ namespace CfipClient
         private TextBox _txtToken;
         private TextBox _txtRepo;
         private TextBox _txtBranch;
+        private const string FakeMask = "********************************";
         public bool ProxyChanged { get; private set; }
 
         public SettingsForm(Config cfg, Logger log)
@@ -5094,7 +5070,16 @@ namespace CfipClient
             _txtRepo = AddRow(table, "发布仓库", RepoText(), null, 1, false);
             AddSpan(table, "格式：owner/name，例如 example/best-cf-ip");
             _txtBranch = AddRow(table, "分支", _cfg.Str("repoBranch", "main"), null, 1, false);
-            _txtToken = AddRow(table, "PAT", "", null, 1, true, "留空不修改", true);
+            _txtToken = AddRow(table, "PAT", "", null, 1, false,
+                _cfg.Token.Length > 0 ? "已加密保存" : "留空不修改", true);
+            if (_cfg.Token.Length > 0)
+            {
+                _txtToken.Text = FakeMask;
+                _txtToken.Enter += delegate { if (_txtToken.Text == FakeMask) _txtToken.SelectAll(); };
+                _txtToken.KeyPress += delegate { if (_txtToken.Text == FakeMask) _txtToken.Clear(); };
+                _txtToken.MouseDown += delegate { if (_txtToken.Text == FakeMask) _txtToken.Clear(); };
+                _txtToken.Leave += delegate { if (_txtToken.Text.Trim().Length == 0) _txtToken.Text = FakeMask; };
+            }
             _txtSource = AddRow(table, "数据源", string.Join(Environment.NewLine, _cfg.List("sourceUrls", "")), null, 4, false, "每行一个");
             _txtSource.Margin = new Padding(0, 10, 0, 0);
             _txtHosts = AddRow(table, "加速域名", string.Join(Environment.NewLine, _cfg.List("hostsDomains", "")), null, 3, false, "每行一个，CF上配置的域名");
@@ -5437,6 +5422,7 @@ namespace CfipClient
                 _cfg.Set("hostsDomains", string.Join("|", hd.ToArray()));
 
                 var token = _txtToken.Text.Trim();
+                if (token == FakeMask) token = "";
                 if (token.Length > 0) _cfg.Token = token;
 
                 _cfg.Save();
@@ -5456,11 +5442,9 @@ namespace CfipClient
         private readonly Config _cfg;
         private readonly CheckedListBox _list = new CheckedListBox();
         private readonly ComboBox _mode = new ComboBox();
-        private readonly ComboBox _sysMode = new ComboBox();
         private readonly TextBox _txtChain = new TextBox();
         private readonly CheckBox _chkSystem = new CheckBox();
-        private readonly Label _lblPac = new Label();
-        private static readonly string[] ModeKeys = { "pac", "hosts", "both" };
+        private static readonly string[] ModeKeys = { "proxy", "hosts", "both" };
 
         public string Mode { get; private set; }
 
@@ -5486,7 +5470,8 @@ namespace CfipClient
             var l = new Label();
             l.Text = text;
             l.AutoSize = true;
-            l.Margin = new Padding(0, 8, 14, 8);
+            l.Anchor = AnchorStyles.Left;
+            l.Margin = new Padding(0, 0, 14, 0);
             return l;
         }
 
@@ -5494,7 +5479,7 @@ namespace CfipClient
         {
             _cfg = cfg;
             Text = "代理设置";
-            ClientSize = new Size(660, 760);
+            ClientSize = new Size(660, 650);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -5530,7 +5515,7 @@ namespace CfipClient
             _list.Font = new Font("Consolas", 9F);
             _list.IntegralHeight = false;
             _list.Dock = DockStyle.Fill;
-            _list.Height = 300;
+            _list.Height = 380;
             _list.Margin = new Padding(0, 0, 0, 10);
             var active = GitHubWebProxy.ActiveDomains(cfg);
             foreach (var d in GitHubWebProxy.Known)
@@ -5560,22 +5545,12 @@ namespace CfipClient
             _mode.DropDownStyle = ComboBoxStyle.DropDownList;
             _mode.Dock = DockStyle.Fill;
             _mode.Margin = new Padding(0, 6, 0, 8);
-            _mode.Items.Add("pac（不写 hosts，走系统代理/PAC）");
+            _mode.Items.Add("proxy（不写 hosts，系统代理指向 127.0.0.1:8080）");
             _mode.Items.Add("hosts（把域名指向 127.0.0.1）");
             _mode.Items.Add("both（两者都用）");
             int cur = Array.IndexOf(ModeKeys, GitHubWebProxy.Mode(cfg));
             _mode.SelectedIndex = cur < 0 ? 0 : cur;
             table.Controls.Add(_mode, 1, row);
-            row++;
-
-            table.Controls.Add(Caption("系统代理"), 0, row);
-            _sysMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _sysMode.Dock = DockStyle.Fill;
-            _sysMode.Margin = new Padding(0, 6, 0, 8);
-            _sysMode.Items.Add("pac（PAC 脚本，按域名分流）");
-            _sysMode.Items.Add("fixed（固定代理 127.0.0.1:8080，全部走代理）");
-            _sysMode.SelectedIndex = SystemProxy.FixedMode(cfg) ? 1 : 0;
-            table.Controls.Add(_sysMode, 1, row);
             row++;
 
             table.Controls.Add(Caption("链式代理"), 0, row);
@@ -5602,14 +5577,6 @@ namespace CfipClient
             table.SetColumnSpan(_chkSystem, 2);
             row++;
 
-            _lblPac.AutoSize = true;
-            _lblPac.ForeColor = SystemColors.GrayText;
-            _lblPac.Margin = new Padding(0, 0, 0, 8);
-            _lblPac.Text = "PAC 地址: " + GitHubWebProxy.PacUrl(cfg);
-            table.Controls.Add(_lblPac, 0, row);
-            table.SetColumnSpan(_lblPac, 2);
-            row++;
-
             body.Controls.Add(table);
             Controls.Add(body);
 
@@ -5629,7 +5596,6 @@ namespace CfipClient
                 Mode = ModeKeys[Math.Max(0, _mode.SelectedIndex)];
                 _cfg.Set("githubWebProxyMode", Mode);
                 _cfg.Set("githubWebProxySystemProxy", _chkSystem.Checked ? "true" : "false");
-                _cfg.Set("githubSystemProxyMode", _sysMode.SelectedIndex == 1 ? "fixed" : "pac");
                 _cfg.Set("githubChainProxy", _txtChain.Text.Trim());
                 try { _cfg.Save(); } catch (Exception ex) { try { if (log != null) log.Write("[设置] 保存失败: " + ex.Message); } catch { } }
                 DialogResult = DialogResult.OK;

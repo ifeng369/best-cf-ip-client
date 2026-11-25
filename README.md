@@ -2,7 +2,7 @@
 
 Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 
-- `cfip-client.exe` —— 每小时优选 Cloudflare IP，生成 `best-cf-ip.txt` 推送到 `ifeng369/best-cf-ip`，把最优 IP 写进 hosts 的 Cloudflare 块；同时内置 GitHub 代理：在 `127.0.0.1:8080` 提供 CONNECT 代理 + PAC（默认，不写 hosts），或把域名在 hosts 里指向 `127.0.0.1:443` 做 TLS 终结，统一转发到 Cloudflare Worker（`gh.ifeng369.top`）
+- `cfip-client.exe` —— 每小时优选 Cloudflare IP，生成 `best-cf-ip.txt` 推送到 `ifeng369/best-cf-ip`，把最优 IP 写进 hosts 的 Cloudflare 块；同时内置 GitHub 代理：在 `127.0.0.1:8080` 提供 CONNECT 代理（默认写入系统代理，不写 hosts），或把域名在 hosts 里指向 `127.0.0.1:443` 做 TLS 终结，统一转发到 Cloudflare Worker（`gh.ifeng369.top`）
 
 ## 运行
 
@@ -86,16 +86,16 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 
 两种接入方式，改配置或点界面「设置」切换：
 
-- **`githubWebProxyMode = pac`（默认，推荐）**：完全不改 hosts。程序在 `127.0.0.1:8080` 提供 CONNECT 代理和 PAC 文件，并把 Windows 系统代理（`AutoConfigURL`）指向 `http://127.0.0.1:8080/proxy.pac`，只让勾选的 GitHub 域名走代理，其他站点一律 `DIRECT`；退出时自动撤销。
+- **`githubWebProxyMode = proxy`（默认，推荐）**：完全不改 hosts。程序在 `127.0.0.1:8080` 提供 CONNECT 代理，并把 Windows 系统代理设为 `127.0.0.1:8080`（`ProxyServer` + `ProxyEnable`）。全部流量先进本地代理：勾选的域名在本地做 TLS 终结后转 Worker，其余按链式代理或直连转发；退出时自动撤销。
 - **`githubWebProxyMode = hosts`**：把勾选域名写进 hosts 的 `# >>> github web proxy managed` 块指向 `127.0.0.1`（443 端口直接 TLS 终结）。`both` 表示两种同时用。
 
 请求处理链：
 
-1. 浏览器发起 TLS 握手（PAC 模式下先 CONNECT 到 8080；hosts 模式下直接连 443）
+1. 浏览器发起 TLS 握手（系统代理模式下先 CONNECT 到 8080；hosts 模式下直接连 443）
 2. 程序用本地根证书签发的 github.com 证书完成 TLS 终结。**注意**：服务端必须只用 TLS 1.2（`SslProtocols.Tls12`），用 `Tls12|Tls13` 会让 Chrome 报 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`
 3. 请求改写成 `https://gh.ifeng369.top/https://<原域名><原路径>` 发给 Worker，响应原样回传（含大文件流式转发）
 
-「设置」对话框里可以逐个勾选域名：勾选的走代理，不勾的直连（PAC 名单与 hosts 代理块都按勾选结果生成，证书 SAN 覆盖全部域名，改勾选不需要重装证书）。
+「设置」对话框里可以逐个勾选域名：勾选的走代理，不勾的直连（hosts 代理块按勾选结果生成，证书 SAN 覆盖全部域名，改勾选不需要重装证书）。
 
 界面：底部「GitHub代理」勾选即开关代理，日志区会打印每条转发记录（时间、方法、域名、状态码、大小、耗时）；「配置 → 代理设置…」里逐域名勾选与切换模式。关窗口收进托盘，退出时自动停止监听并清理 hosts 代理块/系统代理。
 
@@ -103,7 +103,7 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 
 注意事项：
 
-- 代理必须运行：PAC 模式没有代理时这些域名会退回直连（可能被污染）；hosts 模式下程序没开则 GitHub 无法访问。程序启动时会按配置自动启动；配置关闭或启动失败会自动清理 hosts 代理块
+- 代理必须运行：系统代理模式下程序退出会自动撤销系统代理，若异常残留会导致浏览器无法上网（重开程序或手动关闭系统代理即可）；hosts 模式下程序没开则 GitHub 无法访问。程序启动时会按配置自动启动；配置关闭或启动失败会自动清理 hosts 代理块
 - 用 Windows schannel 的工具（curl / git）会因本地根证书没有吊销列表报 `0x80092012 无法检查吊销`：
   - `curl --ssl-no-revoke`
   - `git config --global http.schannelCheckRevoke false`（并把 `http.sslBackend` 设为 `schannel`，OpenSSL 不读 Windows 根证书库）
@@ -132,15 +132,14 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `hostsEnabled` | true | 是否写 Cloudflare hosts 块 |
 | `hostsDomains` | … | 写入 Cloudflare 块的域名列表 |
 | `githubWebProxy` | true | 是否启用 GitHub 本地代理 |
-| `githubWebProxyMode` | pac | 接入方式：`pac`（不写 hosts）/ `hosts` / `both` |
+| `githubWebProxyMode` | proxy | 接入方式：`proxy`（不写 hosts，用系统代理）/ `hosts` / `both` |
 | `githubWebProxyPort` | 443 | hosts 模式的本地监听端口 |
-| `githubProxyPort` | 8080 | pac 模式的 CONNECT 代理与 PAC 端口 |
-| `githubProxyDomains` | 14 个域名 | 勾选走代理的域名，用竖线分隔，未列出的走直连 |
-| `githubWebProxySystemProxy` | true | pac 模式是否自动设置 Windows 系统代理（AutoConfigURL） |
-| `githubSystemProxyMode` | pac | 系统代理方式：`pac`（PAC 脚本按域名分流）/ `fixed`（固定代理 127.0.0.1:8080，全部走本地代理） |
+| `githubProxyPort` | 8080 | CONNECT 代理端口，系统代理指向这里 |
+| `githubProxyDomains` | 18 个域名 | 勾选走代理的域名，用竖线分隔，未列出的走直连 |
+| `githubWebProxySystemProxy` | true | proxy 模式是否自动设置 Windows 系统代理（127.0.0.1:8080） |
 | `githubChainProxy` | 空 | 链式代理 `host:port`：代理名单外的域名转发给它，留空则直连 |
 | `githubChainBreaker` | true | 熔断：某 GitHub 域名连续失败后，冷却期内直接走链式代理（不经 Worker） |
-| `githubChainBreakerFails` | 2 | 连续失败几次触发熔断（ERR / 403 / 429 / 502 / 503 计入） |
+| `githubChainBreakerFails` | 2 | 连续失败几次触发熔断（只计连接类错误与 429；超时、浏览器断开、5xx 不计） |
 | `githubChainBreakerSeconds` | 300 | 熔断冷却秒数，期间该域名直连链式代理 |
 | `githubWebProxyUpstream` | https://gh.ifeng369.top | Worker 上游 |
 | `logKeepDays` | 14 | 日志保留天数 |
