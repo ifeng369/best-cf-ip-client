@@ -295,7 +295,7 @@ namespace CfipClient
             @"^(?<addr>\S+?:\d+)#\s*(?<cc>[A-Za-z]{2,3})(?:-(?<batch>\d{6}))?(?:-(?<seq>\d+))?(?<rest>\s.*)?$",
             RegexOptions.Compiled);
 
-        public static async Task<RunResult> Run(Config cfg, Logger log, bool publish, bool updateHosts, Action<ProbeResult> onEach, bool skipSpeed = false)
+        public static async Task<RunResult> Run(Config cfg, Logger log, bool publish, bool updateHosts, Action<ProbeResult> onEach, bool skipSpeed = false, Action<int, int, int> onProgress = null)
         {
             var r = new RunResult();
             try
@@ -325,7 +325,7 @@ namespace CfipClient
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var totalSw = System.Diagnostics.Stopwatch.StartNew();
-                var r1 = await ProbeAll(cfg, cands, 1, cfg.Int("concurrency", 16), log, onEach);
+                var r1 = await ProbeAll(cfg, cands, 1, cfg.Int("concurrency", 16), log, onEach, onProgress == null ? null : new Action<int, int>(delegate(int d, int t) { onProgress(d, t, 1); }));
                 r.Round1Pass = r1.Count(x => x.Ok);
                 log.Write("第一轮通过 " + r.Round1Pass + "/" + cands.Count + "（耗时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s）");
                 sw.Restart();
@@ -340,7 +340,7 @@ namespace CfipClient
                 if (r2top > 0 && top1.Count > r2top) top1 = top1.Take(r2top).ToList();
 
                 log.Write("第二轮复测前 " + top1.Count + " 个");
-                var r2 = await ProbeAll(cfg, top1.Select(x => x.Cand).ToList(), 2, cfg.Int("round2Concurrency", 8), log, onEach);
+                var r2 = await ProbeAll(cfg, top1.Select(x => x.Cand).ToList(), 2, cfg.Int("round2Concurrency", 8), log, onEach, onProgress == null ? null : new Action<int, int>(delegate(int d, int t) { onProgress(d, t, 2); }));
 
                 var good = r2.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.Int("maxTtfbMs", 6000))
                              .OrderBy(x => x.Score).ToList();
@@ -535,7 +535,7 @@ namespace CfipClient
             return string.Join("\n", lines.ToArray());
         }
 
-        private static async Task<List<ProbeResult>> ProbeAll(Config cfg, List<Candidate> cands, int round, int conc, Logger log, Action<ProbeResult> onEach)
+        private static async Task<List<ProbeResult>> ProbeAll(Config cfg, List<Candidate> cands, int round, int conc, Logger log, Action<ProbeResult> onEach, Action<int, int> onTick)
         {
             int maxConc = Math.Max(1, conc);
             int cur = maxConc;
@@ -550,6 +550,7 @@ namespace CfipClient
                 var part = (await Task.WhenAll(batch.Select(c => ProbeSample(cfg, c, round, samples))).ConfigureAwait(false)).ToList();
                 if (onEach != null) foreach (var pr in part) { try { onEach(pr); } catch { } }
                 all.AddRange(part);
+                if (onTick != null) { try { onTick(all.Count, cands.Count); } catch { } }
 
                 if (adapt && part.Count > 0)
                 {
@@ -3498,7 +3499,21 @@ namespace CfipClient
 
             Task.Run(async () =>
             {
-                var result = await Pipeline.Run(_cfg, _log, publish, _cfg.Bool("hostsEnabled", true), onEach, _cfg.Bool("speedTestAsync", true));
+                var onProgress = new Action<int, int, int>(delegate(int d, int t, int rnd)
+                {
+                    try
+                    {
+                        if (IsDisposed) return;
+                        BeginInvoke((Action)delegate
+                        {
+                            int pct = t > 0 ? (int)Math.Round(d * 100.0 / t) : 0;
+                            _lblState.Text = "状态: 检测中… 第" + rnd + "轮 " + d + "/" + t + "（" + pct + "%）";
+                            _lblState.ForeColor = Color.FromArgb(230, 126, 34);
+                        });
+                    }
+                    catch { }
+                });
+                var result = await Pipeline.Run(_cfg, _log, publish, _cfg.Bool("hostsEnabled", true), onEach, _cfg.Bool("speedTestAsync", true), onProgress);
 
 
                 try
