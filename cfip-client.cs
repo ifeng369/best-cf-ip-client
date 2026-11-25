@@ -189,6 +189,8 @@ namespace CfipClient
             d["githubWebProxyPort"] = "443";
             d["githubWebProxyMode"] = "pac";
             d["githubWebProxySystemProxy"] = "true";
+            d["githubSystemProxyMode"] = "pac";
+            d["githubChainProxy"] = "";
             d["githubGitProxy"] = "true";
             d["githubProxyPort"] = "8080";
             d["githubProxyDomains"] = string.Join("|", GitHubWebProxy.Known);
@@ -1692,7 +1694,7 @@ namespace CfipClient
                 _proxyAccept.Start();
 
                 if (!_hostsMode && cfg.Bool("githubWebProxySystemProxy", true))
-                    _sysProxySet = SystemProxy.Enable(_pacPort, log);
+                    _sysProxySet = SystemProxy.Apply(cfg, log);
 
                 if (GitProxySetup.Enabled(cfg)) GitProxySetup.Enable(cfg, log);
 
@@ -1822,11 +1824,41 @@ namespace CfipClient
                     {
                         stream.Write(ok, 0, ok.Length);
                         stream.Flush();
-                        using (var up = new TcpClient())
+                        string chain = _cfg == null ? "" : _cfg.Str("githubChainProxy", "").Trim();
+                        if (chain.Length > 0)
                         {
-                            up.Connect(host, port);
-                            logStatus = "TUN";
-                            Tunnel(stream, up.GetStream());
+                            var part = chain.Split(':');
+                            string chHost = part[0].Trim();
+                            int chPort = 1080;
+                            if (part.Length > 1) { int tmpPort; if (int.TryParse(part[1].Trim(), out tmpPort)) chPort = tmpPort; }
+                            var ct = new TcpClient();
+                            ct.ReceiveTimeout = 20000;
+                            ct.SendTimeout = 20000;
+                            ct.Connect(chHost, chPort);
+                            var cs = ct.GetStream();
+                            var creq = Encoding.ASCII.GetBytes("CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\n\r\n");
+                            cs.Write(creq, 0, creq.Length);
+                            cs.Flush();
+                            var cresp = ReadHeaders(cs, 8192);
+                            string rline = cresp == null ? "" : Encoding.ASCII.GetString(cresp);
+                            if (rline.IndexOf(" 200") < 0)
+                            {
+                                try { ct.Close(); } catch { }
+                                string first = rline.Length > 0 ? rline.Split('\n')[0].Trim() : "无响应";
+                                throw new Exception("链式代理拒绝 CONNECT " + chHost + ":" + chPort + " -> " + host + "  " + first);
+                            }
+                            logStatus = "CHN";
+                            Tunnel(stream, cs);
+                            try { ct.Close(); } catch { }
+                        }
+                        else
+                        {
+                            using (var up = new TcpClient())
+                            {
+                                up.Connect(host, port);
+                                logStatus = "TUN";
+                                Tunnel(stream, up.GetStream());
+                            }
                         }
                         return;
                     }
@@ -2432,6 +2464,67 @@ namespace CfipClient
             }
         }
 
+        public static string ProxyServer()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath, false))
+                {
+                    if (k == null) return "";
+                    var v = k.GetValue("ProxyServer") as string;
+                    return v ?? "";
+                }
+            }
+            catch { return ""; }
+        }
+
+        // 固定代理模式：清掉 PAC，ProxyServer 指向本地 8080，全部流量都走这里
+        public static bool EnableFixed(int proxyPort, Logger log)
+        {
+            try
+            {
+                string server = "127.0.0.1:" + proxyPort;
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath, true))
+                {
+                    if (k == null) return false;
+                    k.DeleteValue("AutoConfigURL", false);
+                    k.SetValue("ProxyServer", server, Microsoft.Win32.RegistryValueKind.String);
+                    k.SetValue("ProxyOverride", "localhost;127.*;10.*;172.16.*;192.168.*;<local>", Microsoft.Win32.RegistryValueKind.String);
+                    k.SetValue("ProxyEnable", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                }
+                Notify();
+                log.Write("[webproxy] 系统代理设为固定代理 " + server);
+                return true;
+            }
+            catch (Exception ex) { log.Write("[webproxy] 设置固定代理失败: " + ex.Message); return false; }
+        }
+
+        public static bool FixedMode(Config cfg)
+        {
+            return string.Equals(cfg.Str("githubSystemProxyMode", "pac"), "fixed", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 当前系统代理是否已经是我们想要的设置
+        public static bool Match(Config cfg)
+        {
+            int port = cfg.Int("githubProxyPort", 8080);
+            if (FixedMode(cfg))
+            {
+                return ProxyEnableValue() == 1 &&
+                       string.Equals(ProxyServer().Trim(), "127.0.0.1:" + port, StringComparison.OrdinalIgnoreCase) &&
+                       Current().Trim().Length == 0;
+            }
+            return string.Equals(Current(), "http://127.0.0.1:" + port + "/proxy.pac", StringComparison.OrdinalIgnoreCase) &&
+                   ProxyEnableValue() == 0;
+        }
+
+        // 按配置设置系统代理（pac 或 fixed）
+        public static bool Apply(Config cfg, Logger log)
+        {
+            int port = cfg.Int("githubProxyPort", 8080);
+            return FixedMode(cfg) ? EnableFixed(port, log) : Enable(port, log);
+        }
+
         public static void Disable(Logger log)
         {
             try
@@ -3006,7 +3099,7 @@ namespace CfipClient
                     int pacPort = _cfg.Int("githubProxyPort", 8080);
                     if (!_sysProxyYield)
                     {
-                        if (SystemProxy.Hijacked(pacPort))
+                        if (!SystemProxy.Match(_cfg))
                         {
                             _sysProxyYield = true;
                             _log.Write("[webproxy] 系统代理已被其它程序接管（AutoConfigURL=\"" + SystemProxy.Current() + "\"），先让行，等它释放后再恢复");
@@ -3014,7 +3107,7 @@ namespace CfipClient
                     }
                     else if (SystemProxy.Cleared())
                     {
-                        if (SystemProxy.Enable(pacPort, _log))
+                        if (SystemProxy.Apply(_cfg, _log))
                         {
                             _sysProxyYield = false;
                             _log.Write("[webproxy] 其它程序已释放系统代理，已恢复 PAC http://127.0.0.1:" + pacPort + "/proxy.pac");
@@ -5058,6 +5151,8 @@ namespace CfipClient
         private readonly Config _cfg;
         private readonly CheckedListBox _list = new CheckedListBox();
         private readonly ComboBox _mode = new ComboBox();
+        private readonly ComboBox _sysMode = new ComboBox();
+        private readonly TextBox _txtChain = new TextBox();
         private readonly CheckBox _chkSystem = new CheckBox();
         private readonly Label _lblPac = new Label();
         private static readonly string[] ModeKeys = { "pac", "hosts", "both" };
@@ -5068,19 +5163,33 @@ namespace CfipClient
 
         public int SelectedCount
         {
-            get
-            {
-                int n = 0;
-                foreach (var o in _list.CheckedItems) n++;
-                return n;
-            }
+            get { return _list.CheckedItems.Count; }
+        }
+
+        private static Label Hint(string text)
+        {
+            var l = new Label();
+            l.Text = text;
+            l.AutoSize = true;
+            l.ForeColor = SystemColors.GrayText;
+            l.Margin = new Padding(0, 0, 0, 8);
+            return l;
+        }
+
+        private static Label Caption(string text)
+        {
+            var l = new Label();
+            l.Text = text;
+            l.AutoSize = true;
+            l.Margin = new Padding(0, 8, 14, 8);
+            return l;
         }
 
         public ProxySettingsForm(Config cfg, Logger log)
         {
             _cfg = cfg;
             Text = "代理设置";
-            ClientSize = new Size(660, 700);
+            ClientSize = new Size(660, 760);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -5089,81 +5198,117 @@ namespace CfipClient
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96F, 96F);
             try { Icon = AppIcon.Load(); } catch { }
-
-            var lbl = new Label();
-            lbl.Text = "勾选的域名走代理（经部署的 Worker 上游），不勾选的走直连：";
-            lbl.AutoSize = true;
-            lbl.Location = new Point(24, 20);
-            Controls.Add(lbl);
-
-            var active = GitHubWebProxy.ActiveDomains(cfg);
-            foreach (var d in GitHubWebProxy.Known)
+            Load += delegate
             {
-                bool on = active.Contains(d.ToLowerInvariant());
-                _list.Items.Add(d, on);
-            }
-            _list.Location = new Point(24, 56);
-            _list.Size = new Size(612, 360);
-            _list.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+                var wa = Screen.FromControl(this).WorkingArea;
+                if (Height > wa.Height - 40) Height = Math.Max(520, wa.Height - 40);
+            };
+
+            var body = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(20, 16, 20, 8) };
+
+            var table = new TableLayoutPanel();
+            table.Dock = DockStyle.Top;
+            table.AutoSize = true;
+            table.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            table.ColumnCount = 2;
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+
+            int row = 0;
+
+            var lblTop = Hint("勾选的域名走代理（经部署的 Worker 上游），不勾选的走直连：");
+            table.Controls.Add(lblTop, 0, row);
+            table.SetColumnSpan(lblTop, 2);
+            row++;
+
             _list.CheckOnClick = true;
             _list.Font = new Font("Consolas", 9F);
             _list.IntegralHeight = false;
-            Controls.Add(_list);
-
-            var all = new FlowLayoutPanel();
-            all.Location = new Point(24, 434);
-            all.AutoSize = true;
-            all.WrapContents = false;
-            var btnAll = Ui.Button("全选", 92);
-            btnAll.Click += delegate
+            _list.Dock = DockStyle.Fill;
+            _list.Height = 300;
+            _list.Margin = new Padding(0, 0, 0, 10);
+            var active = GitHubWebProxy.ActiveDomains(cfg);
+            foreach (var d in GitHubWebProxy.Known)
             {
-                for (int i = 0; i < _list.Items.Count; i++) _list.SetItemChecked(i, true);
-            };
-            var btnNone = Ui.Button("全不选", 92);
-            btnNone.Click += delegate
-            {
-                for (int i = 0; i < _list.Items.Count; i++) _list.SetItemChecked(i, false);
-            };
-            all.Controls.Add(btnAll);
-            all.Controls.Add(btnNone);
-            Controls.Add(all);
+                int i = _list.Items.Add(d);
+                if (active.Contains(d)) _list.SetItemChecked(i, true);
+            }
+            table.Controls.Add(_list, 0, row);
+            table.SetColumnSpan(_list, 2);
+            row++;
 
-            var modeRow = new FlowLayoutPanel();
-            modeRow.Location = new Point(24, 486);
-            modeRow.Size = new Size(ClientSize.Width - 48, 40);
-            modeRow.WrapContents = false;
-            modeRow.FlowDirection = FlowDirection.LeftToRight;
+            var selRow = new FlowLayoutPanel();
+            selRow.AutoSize = true;
+            selRow.WrapContents = false;
+            selRow.Margin = new Padding(0, 0, 0, 12);
+            var btnAll = Ui.Button("全选", 78);
+            btnAll.Click += delegate { for (int i = 0; i < _list.Items.Count; i++) _list.SetItemChecked(i, true); };
+            var btnNone = Ui.Button("全不选", 88);
+            btnNone.Click += delegate { for (int i = 0; i < _list.Items.Count; i++) _list.SetItemChecked(i, false); };
+            selRow.Controls.Add(btnAll);
+            selRow.Controls.Add(btnNone);
+            table.Controls.Add(selRow, 0, row);
+            table.SetColumnSpan(selRow, 2);
+            row++;
 
-            var lblMode = new Label();
-            lblMode.Text = "模式";
-            lblMode.AutoSize = true;
-            lblMode.Margin = new Padding(0, 10, 14, 0);
-            modeRow.Controls.Add(lblMode);
-
+            table.Controls.Add(Caption("模式"), 0, row);
             _mode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _mode.Items.Add("pac（不改 hosts，走系统代理/PAC）");
+            _mode.Dock = DockStyle.Fill;
+            _mode.Margin = new Padding(0, 6, 0, 8);
+            _mode.Items.Add("pac（不写 hosts，走系统代理/PAC）");
             _mode.Items.Add("hosts（把域名指向 127.0.0.1）");
             _mode.Items.Add("both（两者都用）");
-            _mode.Width = 420;
-            _mode.Margin = new Padding(0, 6, 0, 0);
-            var cur = Array.IndexOf(ModeKeys, GitHubWebProxy.Mode(cfg));
+            int cur = Array.IndexOf(ModeKeys, GitHubWebProxy.Mode(cfg));
             _mode.SelectedIndex = cur < 0 ? 0 : cur;
-            modeRow.Controls.Add(_mode);
-            Controls.Add(modeRow);
+            table.Controls.Add(_mode, 1, row);
+            row++;
 
-            _chkSystem.Text = "同时设置 Windows 系统代理（浏览器走 PAC）";
+            table.Controls.Add(Caption("系统代理"), 0, row);
+            _sysMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _sysMode.Dock = DockStyle.Fill;
+            _sysMode.Margin = new Padding(0, 6, 0, 8);
+            _sysMode.Items.Add("pac（PAC 脚本，按域名分流）");
+            _sysMode.Items.Add("fixed（固定代理 127.0.0.1:8080，全部走代理）");
+            _sysMode.SelectedIndex = SystemProxy.FixedMode(cfg) ? 1 : 0;
+            table.Controls.Add(_sysMode, 1, row);
+            row++;
+
+            table.Controls.Add(Caption("链式代理"), 0, row);
+            var chainCell = new FlowLayoutPanel();
+            chainCell.AutoSize = true;
+            chainCell.WrapContents = false;
+            chainCell.Dock = DockStyle.Fill;
+            chainCell.Margin = new Padding(0, 6, 0, 8);
+            _txtChain.Width = 220;
+            _txtChain.Margin = new Padding(0, 4, 12, 0);
+            _txtChain.Text = cfg.Str("githubChainProxy", "");
+            var lblChainHint = Hint("未命中的域名转给它，留空=直连");
+            lblChainHint.Margin = new Padding(0, 8, 0, 0);
+            chainCell.Controls.Add(_txtChain);
+            chainCell.Controls.Add(lblChainHint);
+            table.Controls.Add(chainCell, 1, row);
+            row++;
+
+            _chkSystem.Text = "同时设置 Windows 系统代理";
             _chkSystem.AutoSize = true;
-            _chkSystem.Location = new Point(24, 540);
+            _chkSystem.Margin = new Padding(0, 8, 0, 8);
             _chkSystem.Checked = cfg.Bool("githubWebProxySystemProxy", true);
-            Controls.Add(_chkSystem);
+            table.Controls.Add(_chkSystem, 0, row);
+            table.SetColumnSpan(_chkSystem, 2);
+            row++;
 
             _lblPac.AutoSize = true;
             _lblPac.ForeColor = SystemColors.GrayText;
-            _lblPac.Location = new Point(24, 578);
+            _lblPac.Margin = new Padding(0, 0, 0, 8);
             _lblPac.Text = "PAC 地址: " + GitHubWebProxy.PacUrl(cfg);
-            Controls.Add(_lblPac);
+            table.Controls.Add(_lblPac, 0, row);
+            table.SetColumnSpan(_lblPac, 2);
+            row++;
 
-            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 72, Padding = new Padding(24, 16, 24, 16) };
+            body.Controls.Add(table);
+            Controls.Add(body);
+
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 64, Padding = new Padding(20, 12, 20, 12) };
             var right = new FlowLayoutPanel();
             right.Dock = DockStyle.Right;
             right.AutoSize = true;
@@ -5179,6 +5324,8 @@ namespace CfipClient
                 Mode = ModeKeys[Math.Max(0, _mode.SelectedIndex)];
                 _cfg.Set("githubWebProxyMode", Mode);
                 _cfg.Set("githubWebProxySystemProxy", _chkSystem.Checked ? "true" : "false");
+                _cfg.Set("githubSystemProxyMode", _sysMode.SelectedIndex == 1 ? "fixed" : "pac");
+                _cfg.Set("githubChainProxy", _txtChain.Text.Trim());
                 try { _cfg.Save(); } catch (Exception ex) { try { if (log != null) log.Write("[设置] 保存失败: " + ex.Message); } catch { } }
                 DialogResult = DialogResult.OK;
                 Close();
