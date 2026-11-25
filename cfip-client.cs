@@ -4221,6 +4221,7 @@ namespace CfipClient
                     host.MinimumSize = new Size(80, Math.Max(40, inner.Height));
                 }
                 parent.Controls.Remove(inner);
+                if (tlp == null) host.Location = inner.Location;
                 parent.Controls.Add(host);
                 if (tlp != null) tlp.SetCellPosition(host, new TableLayoutPanelCellPosition(cellCol, cellRow));
                 else if (idx >= 0) parent.Controls.SetChildIndex(host, idx);
