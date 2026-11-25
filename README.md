@@ -139,6 +139,9 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `githubWebProxySystemProxy` | true | pac 模式是否自动设置 Windows 系统代理（AutoConfigURL） |
 | `githubSystemProxyMode` | pac | 系统代理方式：`pac`（PAC 脚本按域名分流）/ `fixed`（固定代理 127.0.0.1:8080，全部走本地代理） |
 | `githubChainProxy` | 空 | 链式代理 `host:port`：代理名单外的域名转发给它，留空则直连 |
+| `githubChainBreaker` | true | 熔断：某 GitHub 域名连续失败后，冷却期内直接走链式代理（不经 Worker） |
+| `githubChainBreakerFails` | 2 | 连续失败几次触发熔断（ERR / 403 / 429 / 502 / 503 计入） |
+| `githubChainBreakerSeconds` | 300 | 熔断冷却秒数，期间该域名直连链式代理 |
 | `githubWebProxyUpstream` | https://gh.ifeng369.top | Worker 上游 |
 | `logKeepDays` | 14 | 日志保留天数 |
 

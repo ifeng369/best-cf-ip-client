@@ -191,6 +191,9 @@ namespace CfipClient
             d["githubWebProxySystemProxy"] = "true";
             d["githubSystemProxyMode"] = "pac";
             d["githubChainProxy"] = "";
+            d["githubChainBreaker"] = "true";
+            d["githubChainBreakerFails"] = "2";
+            d["githubChainBreakerSeconds"] = "300";
             d["githubGitProxy"] = "true";
             d["githubProxyPort"] = "8080";
             d["githubProxyDomains"] = string.Join("|", GitHubWebProxy.Known);
@@ -1725,6 +1728,92 @@ namespace CfipClient
             }
         }
 
+        // ---- 熔断：某域名连续失败后，冷却期内直接走链式代理（不再经 Worker 中转） ----
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _brkFails =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _brkUntil =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        internal static bool BreakerOpen(Config cfg, string host)
+        {
+            if (cfg == null || !cfg.Bool("githubChainBreaker", true)) return false;
+            if (string.IsNullOrEmpty(host)) return false;
+            long until;
+            if (!_brkUntil.TryGetValue(host, out until)) return false;
+            if (until > DateTime.UtcNow.Ticks) return true;
+            int dummy;
+            _brkUntil.TryRemove(host, out until);
+            _brkFails.TryRemove(host, out dummy);
+            return false;
+        }
+
+        internal static void BreakerNote(Config cfg, string host, string status)
+        {
+            try
+            {
+                if (cfg == null || string.IsNullOrEmpty(host)) return;
+                if (!cfg.Bool("githubChainBreaker", true)) return;
+                bool bad = status == "ERR" || status == "403" || status == "429" || status == "502" || status == "503";
+                if (!bad)
+                {
+                    int prev;
+                    if (_brkFails.TryRemove(host, out prev))
+                    {
+                        long u;
+                        if (_brkUntil.TryRemove(host, out u) && _log != null)
+                            _log.Write("[breaker] " + host + " 已恢复，取消熔断");
+                    }
+                    return;
+                }
+                int n = _brkFails.AddOrUpdate(host, 1, delegate(string k, int v) { return v + 1; });
+                int limit = Math.Max(1, cfg.Int("githubChainBreakerFails", 2));
+                if (n < limit) return;
+                int secs = Math.Max(30, cfg.Int("githubChainBreakerSeconds", 300));
+                _brkUntil[host] = DateTime.UtcNow.AddSeconds(secs).Ticks;
+                _brkFails[host] = 0;
+                if (_log != null)
+                    _log.Write("[breaker] " + host + " 连续失败 " + n + " 次（" + status + "），接下来 " + secs + " 秒直接走链式代理");
+            }
+            catch { }
+        }
+
+        private static bool TryChainTunnel(string chain, string host, int port, Stream client)
+        {
+            bool socks;
+            string chHost;
+            int chPort;
+            ParseChain(chain, out socks, out chHost, out chPort);
+            var ct = new TcpClient();
+            ct.ReceiveTimeout = 20000;
+            ct.SendTimeout = 20000;
+            try
+            {
+                ct.Connect(chHost, chPort);
+                var cs = ct.GetStream();
+                if (socks)
+                {
+                    Socks5Connect(cs, host, port);
+                }
+                else
+                {
+                    var creq = Encoding.ASCII.GetBytes("CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\n\r\n");
+                    cs.Write(creq, 0, creq.Length);
+                    cs.Flush();
+                    var cresp = ReadHeaders(cs, 8192);
+                    string rline = cresp == null ? "" : Encoding.ASCII.GetString(cresp);
+                    if (rline.IndexOf(" 200") < 0) { try { ct.Close(); } catch { } return false; }
+                }
+                Tunnel(client, cs);
+                try { ct.Close(); } catch { }
+                return true;
+            }
+            catch
+            {
+                try { ct.Close(); } catch { }
+                return false;
+            }
+        }
+
         private static void AcceptLoop()
         {
             while (_running)
@@ -1820,6 +1909,19 @@ namespace CfipClient
                     logHost = host;
 
                     var ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection established\r\n\r\n");
+                    string chainAll = _cfg == null ? "" : _cfg.Str("githubChainProxy", "").Trim();
+                    if (Covers(_cfg, host) && chainAll.Length > 0 && BreakerOpen(_cfg, host))
+                    {
+                        stream.Write(ok, 0, ok.Length);
+                        stream.Flush();
+                        if (TryChainTunnel(chainAll, host, port, stream))
+                        {
+                            logStatus = "BRK";
+                            if (_log != null) _log.Write("[breaker] " + host + " 熔断中，本次直接走链式代理");
+                            return;
+                        }
+                        if (_log != null) _log.Write("[breaker] " + host + " 熔断兜底失败，改走 Worker");
+                    }
                     if (!Covers(_cfg, host))
                     {
                         stream.Write(ok, 0, ok.Length);
@@ -1889,6 +1991,8 @@ namespace CfipClient
                 Interlocked.Decrement(ref _active);
                 sw.Stop();
                 Report(logMethod, logHost, logTarget, logStatus, logBytes, sw);
+                if (logStatus != "TUN" && logStatus != "CHN" && logStatus != "BRK")
+                    BreakerNote(_cfg, logHost, logStatus);
             }
         }
 
