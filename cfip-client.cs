@@ -4775,6 +4775,7 @@ namespace CfipClient
         private readonly Button _btnGo = new Button();
         private readonly Label _lblState = new Label();
         private bool _busy;
+        private const string FakeMask = "********************************";
 
         public WizardForm(Config cfg, Logger log)
         {
@@ -4796,7 +4797,15 @@ namespace CfipClient
             _txtPat.UseSystemPasswordChar = true;
             _txtAccount.Text = _cfg.Str("cfAccountId", "");
             bool hasSavedToken = _cfg.CfToken.Length > 0;
-            if (hasSavedToken) _txtToken.Text = "";
+            bool hasSavedPat = _cfg.Token.Length > 0;
+            if (hasSavedToken) _txtToken.Text = FakeMask;
+            if (hasSavedPat) _txtPat.Text = FakeMask;
+            _txtToken.Enter += delegate { if (_txtToken.Text == FakeMask) _txtToken.SelectAll(); };
+            _txtToken.KeyPress += delegate { if (_txtToken.Text == FakeMask) _txtToken.Clear(); };
+            _txtToken.Leave += delegate { if (hasSavedToken && _txtToken.Text.Trim().Length == 0) _txtToken.Text = FakeMask; };
+            _txtPat.Enter += delegate { if (_txtPat.Text == FakeMask) _txtPat.SelectAll(); };
+            _txtPat.KeyPress += delegate { if (_txtPat.Text == FakeMask) _txtPat.Clear(); };
+            _txtPat.Leave += delegate { if (hasSavedPat && _txtPat.Text.Trim().Length == 0) _txtPat.Text = FakeMask; };
 
             var body = new Panel();
             body.Dock = DockStyle.Fill;
@@ -4806,9 +4815,9 @@ namespace CfipClient
             int y = 0;
             AddField(body, ref y, "CF域名", _txtDomain, "例如 example.com，会部署 gh.<域名> 作为代理出口", false);
             AddField(body, ref y, "账号 ID", _txtAccount, "控制台右侧可复制，留空则自动获取", false);
-            AddField(body, ref y, "API Token", _txtToken, hasSavedToken ? "已加密保存，留空则使用已保存的 Token" : "My Profile → API Tokens 新建（Workers Scripts:Edit、Zone:Read、DNS:Edit）", false);
+            AddField(body, ref y, "API Token", _txtToken, hasSavedToken ? "已加密保存（* 为掩码），清空或修改即替换" : "My Profile → API Tokens 新建（Workers Scripts:Edit、Zone:Read、DNS:Edit）", false);
             AddField(body, ref y, "GitHub 仓库", _txtRepo, "可选：owner/name（留空则只做 IP 优选）", false);
-            AddField(body, ref y, "PAT", _txtPat, _cfg.Token.Length > 0 ? "已加密保存，留空则使用已保存的 Token" : "可选：上传 IP 列表用的 GitHub Token", false);
+            AddField(body, ref y, "PAT", _txtPat, _cfg.Token.Length > 0 ? "已加密保存（* 为掩码），清空或修改即替换" : "可选：上传 IP 列表用的 GitHub Token", false);
 
             var lblLog = new Label();
             lblLog.Text = "部署进度";
@@ -4925,6 +4934,8 @@ namespace CfipClient
             var domain = _txtDomain.Text.Trim().TrimEnd('/');
             var token = _txtToken.Text.Trim();
             var pat = _txtPat.Text.Trim();
+            if (token == FakeMask) token = "";
+            if (pat == FakeMask) pat = "";
             var typedToken = token.Length > 0;
             var typedPat = pat.Length > 0;
             if (token.Length == 0) token = _cfg.CfToken;
