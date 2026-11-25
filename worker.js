@@ -80,7 +80,11 @@ function newUrl(urlStr) {
 
 addEventListener('fetch', e => {
     const ret = fetchHandler(e)
-        .catch(err => makeRes('cfworker error:\n' + err.stack, 502))
+        .catch(err => {
+            // 堆栈只打到日志（wrangler tail 可看），回给客户端一行摘要
+            console.error('cfworker error:', (err && (err.stack || err)) || err)
+            return makeRes('cfworker error: ' + ((err && err.message) || err), 502)
+        })
     e.respondWith(ret)
 })
 
@@ -184,8 +188,12 @@ function getCacheTtl(url) {
 
 
 // ==================== 并发请求去重 ====================
-// 同一时间多人请求同一个 GitHub URL，只发一次请求到上游
+// 同一时间多人请求同一个 GitHub URL，只发一次请求到上游。
+// 关键：Response 的 body 是一次性的，多个调用者拿同一个 Response 会抛
+// 「ReadableStream is disturbed」，所以这里缓存的是字节（小响应），
+// 每个调用者各自构造新的 Response；体积过大或长度未知的响应不共享，各自回源。
 const inflightMap = new Map()
+const DEDUPE_MAX_BODY = 2 * 1024 * 1024
 
 /**
  * 对 GET 请求做并发去重：同一时刻相同 URL 只发一次 fetch
@@ -201,19 +209,38 @@ async function dedupedFetch(url, reqInit) {
     }
 
     const key = `GET:${url}`
-    const existing = inflightMap.get(key)
-    if (existing) {
-        return existing
+    let entry = inflightMap.get(key)
+    const mine = !entry
+
+    if (mine) {
+        entry = (async () => {
+            const res = await fetch(url, reqInit)
+            const len = parseInt(res.headers.get('content-length') || '-1', 10)
+            // 太大或长度未知（chunked）：无法安全复用，原样交给创建者
+            if (!(len >= 0 && len <= DEDUPE_MAX_BODY)) return res
+            // arrayBuffer() 拿到的是解码后的字节，原始 content-encoding / content-length
+            // 已不适用，必须去掉，否则会把未压缩的 body 标成 br/gzip
+            const body = await res.arrayBuffer()
+            const headers = new Headers(res.headers)
+            headers.delete('content-encoding')
+            headers.delete('content-length')
+            return { status: res.status, statusText: res.statusText, headers, body }
+        })()
+        inflightMap.set(key, entry)
+        const drop = () => { if (inflightMap.get(key) === entry) inflightMap.delete(key) }
+        entry.then(drop, drop)
     }
 
-    const promise = fetch(url, reqInit).finally(() => {
-        // 请求完成后（无论成功失败）从映射中移除
-        if (inflightMap.get(key) === promise) {
-            inflightMap.delete(key)
-        }
+    const shared = await entry
+    if (shared instanceof Response) {
+        // 不可共享的结果只归创建者，后来的调用者自己发一次
+        return mine ? shared : fetch(url, reqInit)
+    }
+    return new Response(shared.body, {
+        status: shared.status,
+        statusText: shared.statusText,
+        headers: shared.headers,
     })
-    inflightMap.set(key, promise)
-    return promise
 }
 
 
@@ -270,7 +297,7 @@ async function fetchHandler(e) {
         else {
             return httpHandler(req, path, e)
         }
-    } else if (/^(?:https?:\/\/)?(?:[\w-]+\.)*(?:github\.com|githubusercontent\.com|githubassets\.com)(?:\/|$)/i.test(path)) {
+    } else if (/^(?:https?:\/\/)?(?:[\w-]+\.)*(?:github\.com|githubusercontent\.com|githubassets\.com|githubcopilot\.com)(?:\/|$)/i.test(path)) {
         // 通用 GitHub 域名代理（api / codeload / gist / assets / objects / avatars / media 等）
         return httpHandler(req, path, e)
     } else {
@@ -328,6 +355,11 @@ async function httpHandler(req, pathname, ctx) {
         return new Response("invalid url", { status: 400 })
     }
 
+    // WebSocket 升级：不参与缓存与并发去重，直接透传上游的 101
+    if ((reqHdrRaw.get('upgrade') || '').toLowerCase() === 'websocket') {
+        return wsProxy(urlObj, reqHdrNew)
+    }
+
     /** @type {RequestInit} */
     const reqInit = {
         method: req.method,
@@ -370,6 +402,41 @@ function releaseToJsDelivr(url) {
 
 
 /**
+ * WebSocket 透传：带 Upgrade 头 fetch 上游时，运行时把 101 放在 res.webSocket 里，
+ * 必须用 new Response(null, {status:101, webSocket}) 交回客户端；
+ * 走 proxy() 的 new Response(res.body, {status:101}) 会抛 TypeError 变成 502。
+ * @param {URL} urlObj
+ * @param {Headers} headers
+ */
+async function wsProxy(urlObj, headers) {
+    const init = new Headers(headers)
+    init.delete('host')
+    init.delete('content-length')
+    init.set('upgrade', 'websocket')
+    init.set('connection', 'Upgrade')
+
+    let res
+    try {
+        res = await fetch(urlObj.href, { method: 'GET', headers: init, redirect: 'manual' })
+    } catch (err) {
+        console.error('ws fetch error:', (err && (err.stack || err)) || err)
+        return new Response('websocket proxy error: ' + ((err && err.message) || err), { status: 502 })
+    }
+
+    if (res.webSocket) {
+        const hdr = {}
+        const proto = res.headers.get('sec-websocket-protocol')
+        if (proto) hdr['sec-websocket-protocol'] = proto
+        return new Response(null, { status: 101, webSocket: res.webSocket, headers: hdr })
+    }
+
+    // 上游未升级（401/404 等）：原样返回，状态码必须在 200..599 之内
+    const status = res.status >= 200 && res.status <= 599 ? res.status : 502
+    return new Response(res.body, { status, headers: res.headers })
+}
+
+
+/**
  *
  * @param {URL} urlObj
  * @param {RequestInit} reqInit
@@ -395,6 +462,14 @@ async function proxy(urlObj, reqInit, originalUrl, originalReq, ctx, retries = 3
     const resHdrNew = new Headers(resHdrOld)
 
     const status = res.status
+
+    // 兜底：101 无法用 new Response(body,{status}) 构造（会抛 TypeError 变 502）
+    if (status === 101) {
+        if (res.webSocket) {
+            return new Response(null, { status: 101, webSocket: res.webSocket })
+        }
+        return new Response('websocket upgrade not supported', { status: 502 })
+    }
 
     // 429 Too Many Requests — 自动重试（指数退避）+ 降级到镜像
     if (status === 429 && retries > 0) {
@@ -424,6 +499,13 @@ async function proxy(urlObj, reqInit, originalUrl, originalReq, ctx, retries = 3
         const retryAfter = parseInt(resHdrOld.get('Retry-After') || '2', 10)
         const delay = Math.min(Math.pow(2, 4 - retries) * 1000, retryAfter * 1000)
         await new Promise(r => setTimeout(r, delay))
+        return proxy(urlObj, reqInit, originalUrl, originalReq, ctx, retries - 1, mirrorIndex)
+    }
+
+    // 502/503：上游边缘临时故障（Fastly/CF 抖动），GET 无 body 时退避重试一次
+    if ((status === 502 || status === 503) && retries > 0 &&
+        reqInit.method === 'GET' && reqInit.body == null) {
+        await new Promise(r => setTimeout(r, 500))
         return proxy(urlObj, reqInit, originalUrl, originalReq, ctx, retries - 1, mirrorIndex)
     }
 
