@@ -1760,7 +1760,7 @@ namespace CfipClient
             {
                 if (cfg == null || string.IsNullOrEmpty(host)) return;
                 if (!cfg.Bool("githubChainBreaker", true)) return;
-                bool bad = status == "ERR" || status == "403" || status == "429" || status == "502" || status == "503";
+                bool bad = status == "ERR" || status == "429" || status == "502" || status == "503";
                 if (!bad)
                 {
                     int prev;
@@ -1784,18 +1784,20 @@ namespace CfipClient
             catch { }
         }
 
-        private static bool TryChainTunnel(string chain, string host, int port, Stream client)
+        private static bool TryChainTunnel(string chain, string host, int port, Stream client, out long bytes)
         {
+            bytes = 0;
             bool socks;
             string chHost;
             int chPort;
             ParseChain(chain, out socks, out chHost, out chPort);
             var ct = new TcpClient();
-            ct.ReceiveTimeout = 20000;
-            ct.SendTimeout = 20000;
+            ct.ReceiveTimeout = 4000;
+            ct.SendTimeout = 4000;
             try
             {
-                ct.Connect(chHost, chPort);
+                var conn = ct.ConnectAsync(chHost, chPort);
+                if (!conn.Wait(4000)) { try { ct.Close(); } catch { } return false; }
                 var cs = ct.GetStream();
                 if (socks)
                 {
@@ -1810,7 +1812,9 @@ namespace CfipClient
                     string rline = cresp == null ? "" : Encoding.ASCII.GetString(cresp);
                     if (rline.IndexOf(" 200") < 0) { try { ct.Close(); } catch { } return false; }
                 }
-                Tunnel(client, cs);
+                ct.ReceiveTimeout = 0;
+                ct.SendTimeout = 0;
+                bytes = Tunnel(client, cs);
                 try { ct.Close(); } catch { }
                 return true;
             }
@@ -1819,6 +1823,19 @@ namespace CfipClient
                 try { ct.Close(); } catch { }
                 return false;
             }
+        }
+
+        internal static void BreakerReset(Config cfg, string host, string why)
+        {
+            try
+            {
+                if (cfg == null || string.IsNullOrEmpty(host)) return;
+                long u;
+                int n;
+                bool had = _brkUntil.TryRemove(host, out u) | _brkFails.TryRemove(host, out n);
+                if (had && _log != null) _log.Write("[breaker] " + host + " 取消熔断" + (why.Length > 0 ? "（" + why + "）" : ""));
+            }
+            catch { }
         }
 
         private static void AcceptLoop()
@@ -1921,13 +1938,24 @@ namespace CfipClient
                     {
                         stream.Write(ok, 0, ok.Length);
                         stream.Flush();
-                        if (TryChainTunnel(chainAll, host, port, stream))
+                        long brkBytes;
+                        if (TryChainTunnel(chainAll, host, port, stream, out brkBytes))
                         {
                             logStatus = "BRK";
-                            if (_log != null) _log.Write("[breaker] " + host + " 熔断中，本次直接走链式代理");
+                            logBytes += brkBytes;
+                            if (brkBytes <= 0)
+                            {
+                                BreakerReset(_cfg, host, "链式代理无数据");
+                                if (_log != null) _log.Write("[breaker] " + host + " 链式代理无数据返回，取消熔断，下次改走 Worker");
+                            }
+                            else if (_log != null)
+                            {
+                                _log.Write("[breaker] " + host + " 熔断中，本次直接走链式代理");
+                            }
                             return;
                         }
-                        if (_log != null) _log.Write("[breaker] " + host + " 熔断兜底失败，改走 Worker");
+                        BreakerReset(_cfg, host, "链式代理连接失败");
+                        if (_log != null) _log.Write("[breaker] " + host + " 熔断兜底失败，取消熔断，改走 Worker");
                     }
                     if (!Covers(_cfg, host))
                     {
@@ -2196,8 +2224,9 @@ namespace CfipClient
             }
         }
 
-        private static void Tunnel(Stream a, Stream b)
+        private static long Tunnel(Stream a, Stream b)
         {
+            long totalOut = 0;
             var t = new Thread(delegate ()
             {
                 try
@@ -2224,10 +2253,12 @@ namespace CfipClient
                     a.Write(buf2, 0, n2);
                     a.Flush();
                     Interlocked.Add(ref TotalBytes, n2);
+                    totalOut += n2;
                 }
             }
             catch { }
             finally { try { a.Close(); } catch { } }
+            return totalOut;
         }
 
         private static string PacText()
