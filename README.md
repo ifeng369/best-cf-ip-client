@@ -21,6 +21,7 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 
 底部按钮：`检测并发布 | 检测 | 配置 | 打开日志 | 打开 hosts | ☐开机启动 | ☐GitHub代理`
 
+- `IP 列表`：双击一行把它写入 hosts；右键可选「设为 host IP」或「设为 GitHub 代理」（设为代理后会校验该 IP 能否访问 GitHub，失败时顶部 hosts 后面显示错误）
 - `检测并发布`：只有配了 PAT 和发布仓库时才显示（否则自动隐藏）
 - `配置`：界面化改配置（仓库、PAT、数据源、探测域名、并发、定时、hosts 开关），底部「代理设置…」打开域名勾选窗口
 - `GitHub代理`：直接开关代理，勾上即启动 443/8080 监听
@@ -40,8 +41,10 @@ Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：
 
 - 抓取多个源（jsDelivr → gh.ifeng369.top → raw 依次回退），取第一个可用的候选列表
 - 两轮探测：第一轮 TCP 握手 → TLS 握手（严格校验证书）→ `GET /cdn-cgi/trace`；第二轮用 GitHub 真实响应校验（默认 `GET /https://api.github.com/rate_limit`，必须 200 且返回 rate_limit JSON），403/错误页的边缘 IP 直接剔除
-- 生成两个文件并提交到仓库：`best-cf-ip.txt`（第一轮通过的全部 IP）与 `best-cf-ip-github.txt`（第二轮通过、GitHub 真响应校验过的 IP）；格式 `104.17.156.65:443#US-112409-0001 🇺🇸 1.2M`，末段是下载速度（`1.2M` = MB/s，不足 1M 写 `850K`），没测到速度就不写；两文件都不变时跳过提交
+- 生成两个文件并提交到仓库：`best-cf-ip.txt`（第一轮通过的全部 IP）与 `best-cf-ip-github.txt`（第二轮通过、GitHub 真响应校验过的 IP）；格式 `104.17.156.65:443#US-112409-0001 🇺🇸 SJC 1.2M`，倒数第二段是机房码（来自 `cdn-cgi/trace` 的 `colo=`），末段是下载速度（`1.2M` = MB/s，不足 1M 写 `850K`），没测到速度就不写；两文件都不变时跳过提交
 - 把最优 IP 写进 hosts 的 `# >>> best-cf-ip client managed` 块，写前备份、改后刷新 DNS，IP 抖动时沿用仍可用且分数接近的旧 IP
+- 列表新增「机房」列；排序时与当前最优 IP 同机房的候选享受 8% 的分数容差，减少机房之间的来回切换
+- 每轮结束按原因统计失败分布（连接超时 / TLS / GitHub 403 / 5xx / 无 colo …）写进日志；测速连续 N 个 429 判定被限速，直接中止本轮并改为按延迟排序
 
 定时完全由程序内的计时器负责（不用计划任务）。启动不自动跑，之后每 `intervalMinutes` 分钟一轮；手动点按钮会重算下次时间。关窗口收进托盘；托盘菜单可显示界面、立即检测、打开日志、退出。
 
@@ -116,14 +119,14 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `sourceUrls` | jsDelivr\|gh.ifeng369.top\|raw | CF IP 列表源，`|` 分隔依次回退 |
 | `probeHost` / `probePath` | best-cf-ip.ifeng369.top / /cdn-cgi/trace | 探测目标 |
 | `githubCheckPath` | https://api.github.com/rate_limit | 第二轮 GitHub 校验路径（403 会被剔除） |
-| `concurrency` / `round2Concurrency` | 8 / 8 | 两轮探测并发（固定值，不自适应） |
-| `round2Top` | 50 | 第二轮只复测第一轮最优的前 N 个（0 = 全部） |
+| `concurrency` / `round2Concurrency` | 16 / 8 | 两轮探测并发 |
 | `minPass` | 15 | 最少通过数 |
-| `probeSamples` | 1 | 第二轮每个 IP 采样次数（TLS 取最小值、TTFB 取中位数，成功过半才算通过） |
-| `adaptiveConcurrency` | false | 并发自适应：失败率高于 25% 自动降并发，低于 5% 再逐步加回 |
+| `probeSamples` | 3 | 第二轮每个 IP 采样次数（TLS 取最小值、TTFB 取中位数，成功过半才算通过） |
+| `adaptiveConcurrency` | true | 并发自适应：失败率高于 25% 自动降并发，低于 5% 再逐步加回 |
 | `speedTestEnabled` / `speedTestPath` | true / raw.githubusercontent.com/torvalds/linux/master/kernel/sched/core.c | 吞吐测速开关与下载样本地址（经 Worker 代理下载） |
-| `speedCapBytes` / `speedTop` / `speedConcurrency` | 262144 / 0 / 8 | 每个 IP 最多下载字节、测速 IP 个数（0 = 全部）、测速并发 |
-| `speedBitsLimit` / `speedTimeLimitMs` | 1000000 / 4000 | 每个 IP 最多下载比特（≈125 KB）与最多耗时，达到即停 |
+| `speedCapBytes` / `speedTop` / `speedConcurrency` | 524288 / 60 / 4 | 每个 IP 最多下载字节、测速 IP 个数（0 = 全部）、测速并发 |
+| `speedBitsLimit` / `speedTimeLimitMs` | 4194304 / 6000 | 每个 IP 最多下载比特（≈512 KB）与最多耗时，达到即停 |
+| `speedLimitAbort` | 3 | 连续 N 个 429 判定被限速，中止本轮测速（速度数据不可信时列表按延迟排序） |
 | `speedTestAsync` | true | 测速在界面后台执行：列表先按分数出结果，每个 IP 测完即填「速度」，全部完成后按速度倒序重排 |
 | `intervalMinutes` | 60 | 定时检测间隔 |
 | `runOnStart` | false | 启动是否立刻跑一轮 |
@@ -141,7 +144,9 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `githubChainBreaker` | true | 熔断：某 GitHub 域名连续失败后，冷却期内直接走链式代理（不经 Worker） |
 | `githubChainBreakerFails` | 2 | 连续失败几次触发熔断（只计连接类错误与 429；超时、浏览器断开、5xx 不计） |
 | `githubChainBreakerSeconds` | 300 | 熔断冷却秒数，期间该域名直连链式代理 |
-| `githubWebProxyUpstream` | https://gh.ifeng369.top | Worker 上游 |
+| `githubWebProxyUpstream` | https://gh.ifeng369.top | Worker 上游（自动用 state.ini 里的测速结果直连 IP，请求失败即按列表切换，全失败才回落 DNS） |
+| `githubWebProxyPinnedIp` | 空 | 固定 GitHub 代理优选 IP；右键「设为 GitHub 代理」时写入并保存，校验失败或不可用时自动取消并切回候选列表 |
+| `githubSlowTtfbMs` / `githubSlowFails` | 5000 / 2 | 当前 IP 连续 N 次首字节超过该毫秒数，自动判定为慢并切换下一个候选 |
 | `logKeepDays` | 14 | 日志保留天数 |
 
 ## 说明

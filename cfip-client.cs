@@ -162,17 +162,17 @@ namespace CfipClient
             d["probeBudgetMs"] = "12000";
             d["maxTtfbMs"] = "6000";
             d["minPass"] = "15";
-            d["probeSamples"] = "1";
-            d["adaptiveConcurrency"] = "false";
+            d["probeSamples"] = "3";
+            d["adaptiveConcurrency"] = "true";
             d["speedTestEnabled"] = "true";
             d["speedTestPath"] = "https://raw.githubusercontent.com/torvalds/linux/master/kernel/sched/core.c";
-            d["speedCapBytes"] = "262144";
-            d["speedBitsLimit"] = "1000000";
-            d["speedTop"] = "0";
+            d["speedCapBytes"] = "524288";
+            d["speedBitsLimit"] = "4194304";
+            d["speedTop"] = "60";
             d["speedTestAsync"] = "true";
-            d["speedConcurrency"] = "8";
-            d["speedTimeLimitMs"] = "4000";
-            d["round2Top"] = "50";
+            d["speedConcurrency"] = "4";
+            d["speedTimeLimitMs"] = "6000";
+            d["speedLimitAbort"] = "3";
             d["repoOwner"] = "";
             d["repoName"] = "";
             d["repoBranch"] = "main";
@@ -197,6 +197,9 @@ namespace CfipClient
             d["githubProxyPort"] = "8080";
             d["githubProxyDomains"] = string.Join("|", GitHubWebProxy.Known);
             d["githubWebProxyUpstream"] = "";
+            d["githubWebProxyPinnedIp"] = "";
+            d["githubSlowTtfbMs"] = "5000";
+            d["githubSlowFails"] = "2";
             foreach (var kv in d) cfg._items.Add(new KeyValuePair<string, string>(kv.Key, kv.Value));
             cfg.Save();
             return cfg;
@@ -264,8 +267,18 @@ namespace CfipClient
         public int Round = 1;
         public double SpeedKbps;
         public string SpeedErr = "";
+        public bool SpeedLimited;
+        public string Colo = "";   // 第一轮 trace 里的机房码（SJC / HKG …）
 
         public double Score { get { return TlsMs + TtfbMs; } }
+    }
+
+    /// <summary>测速批次的汇总状态：连续 429 判定被限速就中止本轮。</summary>
+    internal class SpeedOutcome
+    {
+        public int Limited;
+        public bool Aborted;
+        public int Skipped;
     }
 
     internal class RunResult
@@ -278,6 +291,7 @@ namespace CfipClient
         public int Published;
         public string PublishState = "";
         public string BestIp = "";
+        public string BestColo = "";
         public double BestScore;
         public string Text = "";
         public bool HostsChanged;
@@ -327,27 +341,39 @@ namespace CfipClient
                 var r1 = await ProbeAll(cfg, cands, 1, cfg.Int("concurrency", 16), log, onEach, onProgress == null ? null : new Action<int, int>(delegate(int d, int t) { onProgress(d, t, 1); }));
                 r.Round1Pass = r1.Count(x => x.Ok);
                 log.Write("第一轮通过 " + r.Round1Pass + "/" + cands.Count + "（耗时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s）");
+                LogFailSummary(log, "第一轮", r1);
                 sw.Restart();
 
+                // 机房抖动抑制：优先与当前在用 IP 同机房（最多容忍 8% 的分数劣势）
+                string curIp = GitHubWebProxy.SelectedIp();
+                if (curIp.Length == 0) curIp = StateStore.BestIp();
+                string curColo = r1.Where(x => x.Colo.Length > 0 && x.Cand.Ip == curIp).Select(x => x.Colo).FirstOrDefault() ?? "";
+                if (curColo.Length == 0) curColo = StateStore.BestColo();
+                if (curColo.Length > 0) log.Write("[stat] 当前最优 " + (curIp.Length > 0 ? curIp : "-") + " 在机房 " + curColo + "，同机房优先");
+
                 var top1 = r1.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.Int("maxTtfbMs", 6000))
-                             .OrderBy(x => x.Score).ToList();
+                             .OrderBy(x => ColoKey(x, curColo)).ToList();
                 
                 if (top1.Count == 0) throw new Exception("第一轮没有任何可用 IP");
 
                 var round1All = top1;
-                int r2top = cfg.Int("round2Top", 50);
-                if (r2top > 0 && top1.Count > r2top) top1 = top1.Take(r2top).ToList();
 
-                log.Write("第二轮复测前 " + top1.Count + " 个");
+                log.Write("第二轮复测全部 " + top1.Count + " 个");
                 var r2 = await ProbeAll(cfg, top1.Select(x => x.Cand).ToList(), 2, cfg.Int("round2Concurrency", 8), log, onEach, onProgress == null ? null : new Action<int, int>(delegate(int d, int t) { onProgress(d, t, 2); }));
 
+                // 第二轮不再打 trace，机房码从第一轮回填
+                var coloMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var x in round1All) if (x.Colo.Length > 0) coloMap[x.Cand.Ip] = x.Colo;
+                foreach (var x in r2)
+                {
+                    string c;
+                    if (x.Colo.Length == 0 && coloMap.TryGetValue(x.Cand.Ip, out c)) x.Colo = c;
+                }
+
                 var good = r2.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.Int("maxTtfbMs", 6000))
-                             .OrderBy(x => x.Score).ToList();
+                             .OrderBy(x => ColoKey(x, curColo)).ToList();
                 r.Round2Pass = good.Count;
-                var gh403 = r2.Count(x => !x.Ok && x.Err != null && x.Err.IndexOf("403", StringComparison.Ordinal) >= 0);
-                if (gh403 > 0) log.Write("第二轮已过滤 GitHub 403 边缘 IP " + gh403 + " 个");
-                foreach (var g in r2.Where(x => !x.Ok && x.Err != null).GroupBy(x => x.Err).OrderByDescending(g2 => g2.Count()).Take(3))
-                    log.Write("[dbg] 第二轮失败 x" + g.Count() + ": " + g.Key);
+                LogFailSummary(log, "第二轮", r2);
                 log.Write("第二轮通过 " + good.Count + "（耗时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s）");
                 sw.Restart();
 
@@ -366,13 +392,14 @@ namespace CfipClient
                     else
                     {
                         log.Write("测速 " + round1All.Count + " 个（并发 " + cfg.Int("speedConcurrency", 8) + "，每个 " + (cfg.Int("speedCapBytes", 262144) / 1024) + " KB）…");
-                        await SpeedAll(cfg, round1All, log, onEach).ConfigureAwait(false);
+                        var so = new SpeedOutcome();
+                        await SpeedAll(cfg, round1All, log, onEach, so).ConfigureAwait(false);
                         var sp = round1All.Where(x => x.SpeedKbps > 0).ToList();
                         log.Write("测速完成 " + sp.Count + "/" + round1All.Count + " 个" + (sp.Count > 0 ? "，最快 " + SpeedText(sp.Max(x => x.SpeedKbps)) + "/s" : ""));
                         log.Write("[time] 测速用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + " s");
                         MergeSpeeds(chosen, round1All);
 
-                        if (sp.Count > 0)
+                        if (!so.Aborted && sp.Count > 0)
                         {
                             var measured = chosen.Where(x => x.SpeedKbps > 0).ToList();
                             var rest = chosen.Where(x => x.SpeedKbps <= 0).ToList();
@@ -385,6 +412,7 @@ namespace CfipClient
                 r.Top = chosen;
                 log.Write("列表显示 " + chosen.Count + " 条（总耗时 " + totalSw.Elapsed.TotalSeconds.ToString("0.0") + " s）");
                 r.BestIp = chosen[0].Cand.Ip;
+                r.BestColo = chosen[0].Colo;
                 r.BestScore = chosen[0].Score;
                 r.Text = Compose(chosen, DateTime.Now);
                 log.Write("最优 " + chosen[0].Cand.Addr + "  TLS " + chosen[0].TlsMs.ToString("0") + "ms  TTFB " + chosen[0].TtfbMs.ToString("0") + "ms");
@@ -479,6 +507,7 @@ namespace CfipClient
             {
                 sb.Append(list[i].Cand.Addr).Append('#').Append(list[i].Cand.Country).Append('-').Append(batch)
                   .Append('-').Append((i + 1).ToString("0000")).Append(list[i].Cand.Rest);
+                if (list[i].Colo.Length > 0) sb.Append(' ').Append(list[i].Colo);
                 if (list[i].SpeedKbps > 0) sb.Append(' ').Append(SpeedText(list[i].SpeedKbps));
                 sb.Append('\n');
             }
@@ -587,8 +616,56 @@ namespace CfipClient
             res.ConnectMs = Median(oks.Select(x => x.ConnectMs).ToList());
             res.TlsMs = oks.Min(x => x.TlsMs);
             res.TtfbMs = Median(oks.Select(x => x.TtfbMs).ToList());
+            res.Colo = oks.Select(x => x.Colo).FirstOrDefault(c => !string.IsNullOrEmpty(c)) ?? "";
             if (!res.Ok) res.Err = "仅 " + oks.Count + "/" + samples + " 次成功";
             return res;
+        }
+
+        // 同机房优先：分数给 8% 的容差，避免机房之间来回跳
+        private static double ColoKey(ProbeResult pr, string colo)
+        {
+            return colo.Length > 0 && pr.Colo == colo ? pr.Score * 0.92 : pr.Score;
+        }
+
+        // 失败归类，用于每轮结束后的分布统计
+        private static string FailKind(string err)
+        {
+            if (string.IsNullOrEmpty(err)) return "其它";
+            if (err.IndexOf("超出总预算", StringComparison.Ordinal) >= 0) return "预算超时";
+            if (err.IndexOf("连接超时", StringComparison.Ordinal) >= 0) return "连接超时";
+            if (err.IndexOf("读取数据", StringComparison.Ordinal) >= 0 ||
+                err.IndexOf("没有正确答复", StringComparison.Ordinal) >= 0) return "读超时";
+            if (err.IndexOf("无响应", StringComparison.Ordinal) >= 0) return "无响应";
+            if (err.IndexOf("不含 colo", StringComparison.Ordinal) >= 0) return "无 colo";
+            if (err.IndexOf("非 rate_limit", StringComparison.Ordinal) >= 0 ||
+                err.IndexOf("GitHub 响应异常", StringComparison.Ordinal) >= 0) return "GitHub 异常响应";
+            if (Regex.IsMatch(err, @"\b403\b")) return "GitHub 403";
+            if (Regex.IsMatch(err, @"\b429\b")) return "429 限速";
+            if (Regex.IsMatch(err, @"\b5\d\d\b")) return "5xx";
+            if (err.IndexOf("SSPI", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("SSL", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("TLS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("身份验证", StringComparison.Ordinal) >= 0 ||
+                err.IndexOf("远程证书", StringComparison.Ordinal) >= 0) return "TLS 失败";
+            if (err.IndexOf("HTTP", StringComparison.Ordinal) >= 0) return "HTTP 其它";
+            if (err.IndexOf("Socket", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("连接", StringComparison.Ordinal) >= 0) return "连接失败";
+            return "其它";
+        }
+
+        private static void LogFailSummary(Logger log, string round, List<ProbeResult> all)
+        {
+            var bad = all.Where(x => !x.Ok).ToList();
+            if (bad.Count == 0) return;
+            var groups = bad.GroupBy(x => FailKind(x.Err)).OrderByDescending(g => g.Count()).ToList();
+            log.Write("[stat] " + round + "失败 " + bad.Count + "/" + all.Count + "：" +
+                      string.Join("、", groups.Select(g => g.Key + " " + g.Count()).ToArray()));
+            foreach (var g in groups.Take(3))
+            {
+                var sample = g.Select(x => x.Err).FirstOrDefault(e => !string.IsNullOrEmpty(e)) ?? "";
+                if (sample.Length > 100) sample = sample.Substring(0, 100);
+                log.Write("[stat]   " + g.Key + " 例: " + sample);
+            }
         }
 
         private static double Median(List<double> v)
@@ -600,19 +677,38 @@ namespace CfipClient
         }
 
         // 吞吐测速：对分数靠前的若干 IP 下载一段固定上限的字节，算 KB/s
-        internal static async Task SpeedAll(Config cfg, List<ProbeResult> list, Logger log, Action<ProbeResult> onEach)
+        internal static async Task SpeedAll(Config cfg, List<ProbeResult> list, Logger log, Action<ProbeResult> onEach, SpeedOutcome outcome = null)
         {
             int top = cfg.Int("speedTop", 0);
             int conc = Math.Max(1, cfg.Int("speedConcurrency", 8));
+            int limitAbort = Math.Max(0, cfg.Int("speedLimitAbort", 3));
             var targets = (top <= 0 || top > list.Count) ? list : list.Take(top).ToList();
+            int streak = 0;
             for (int i = 0; i < targets.Count; i += conc)
             {
                 var batch = targets.Skip(i).Take(conc).ToList();
-                await Task.WhenAll(batch.Select(pr => Task.Run(() =>
+                var flags = await Task.WhenAll(batch.Select(pr => Task.Run(() =>
                 {
                     SpeedSync(cfg, pr);
                     if (onEach != null) { try { onEach(pr); } catch { } }
+                    return pr.SpeedLimited;
                 }))).ConfigureAwait(false);
+
+                int lim = flags.Count(f => f);
+                if (lim > 0) streak += lim; else streak = 0;
+                if (outcome != null) outcome.Limited += lim;
+
+                // 连续 429：被判限速，继续测只会污染速度数据
+                if (limitAbort > 0 && streak >= limitAbort)
+                {
+                    int skipped = targets.Count - (i + batch.Count);
+                    for (int k = i + batch.Count; k < targets.Count; k++) targets[k].SpeedErr = "限速中止";
+                    if (outcome != null) { outcome.Aborted = true; outcome.Skipped = skipped; }
+                    if (log != null)
+                        log.Write("[speed] 连续 " + streak + " 个 429，中止本轮测速（剩余 " + skipped +
+                                  " 个未测；速度数据不可信，列表按延迟排序）");
+                    return;
+                }
                 if (i + conc < targets.Count) await Task.Delay(150).ConfigureAwait(false);
             }
         }
@@ -671,6 +767,11 @@ namespace CfipClient
                         if (!okHead)
                         {
                             var line = head.Replace("\r", " ").Replace("\n", " ").Trim();
+                            if (head.IndexOf(" 429 ", StringComparison.Ordinal) >= 0)
+                            {
+                                pr.SpeedLimited = true;
+                                throw new Exception("429 限速");
+                            }
                             if (line.Length > 80) line = line.Substring(0, 80);
                             throw new Exception("HTTP " + line);
                         }
@@ -784,6 +885,7 @@ namespace CfipClient
                         }
 
                         var body = Encoding.ASCII.GetString(ms.ToArray());
+                        if (body.Length == 0) throw new Exception("无响应（0 字节）");
                         if (body.IndexOf(" 200 ", StringComparison.Ordinal) < 0 && !body.StartsWith("HTTP/1.1 200"))
                         {
                             var head = body.Length > 80 ? body.Substring(0, 80) : body;
@@ -798,8 +900,12 @@ namespace CfipClient
                             if (body.IndexOf("\"rate\"", StringComparison.Ordinal) < 0)
                                 throw new Exception("GitHub 响应异常（非 rate_limit）");
                         }
-                        else if (body.IndexOf("colo=", StringComparison.Ordinal) < 0)
-                            throw new Exception("响应内容不含 colo");
+                        else
+                        {
+                            var cm = Regex.Match(body, "colo=([A-Za-z0-9]+)");
+                            if (!cm.Success) throw new Exception("响应内容不含 colo");
+                            res.Colo = cm.Groups[1].Value.ToUpperInvariant();
+                        }
                         res.Ok = true;
                     }
                 }
@@ -1500,6 +1606,72 @@ namespace CfipClient
             catch { return "state.ini"; }
         }
 
+        /// <summary>最近一次测速选出的最优 IP（空表示没有记录）。</summary>
+        public static string BestIp()
+        {
+            try
+            {
+                var p = Path();
+                if (!File.Exists(p)) return "";
+                foreach (var ln in File.ReadAllLines(p, Encoding.UTF8))
+                {
+                    if (ln.StartsWith("best=", StringComparison.Ordinal))
+                        return ln.Substring(5).Trim();
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>最近一次测速选出的最优 IP 所在机房（空表示没有记录）。</summary>
+        public static string BestColo()
+        {
+            try
+            {
+                var p = Path();
+                if (!File.Exists(p)) return "";
+                foreach (var ln in File.ReadAllLines(p, Encoding.UTF8))
+                {
+                    if (ln.StartsWith("bestcolo=", StringComparison.Ordinal))
+                        return ln.Substring(9).Trim();
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        /// <summary>最近一次测速的候选 IP 列表（state.ini 里的 row= 行，按得分从高到低）。</summary>
+        public static List<string> Rows()
+        {
+            var list = new List<string>();
+            try
+            {
+                var p = Path();
+                if (!File.Exists(p)) return list;
+                foreach (var ln in File.ReadAllLines(p, Encoding.UTF8))
+                {
+                    if (!ln.StartsWith("row=", StringComparison.Ordinal)) continue;
+                    var body = ln.Substring(4);
+                    int tab = body.IndexOf('\t');
+                    var ip = (tab > 0 ? body.Substring(0, tab) : body).Trim();
+                    if (ip.Length > 0 && !list.Contains(ip)) list.Add(ip);
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        /// <summary>state.ini 的写入时间，用来发现测速结果更新。</summary>
+        public static DateTime Stamp()
+        {
+            try
+            {
+                var p = Path();
+                return File.Exists(p) ? File.GetLastWriteTimeUtc(p) : DateTime.MinValue;
+            }
+            catch { return DateTime.MinValue; }
+        }
+
         public static void Save(RunResult r)
         {
             var sb = new StringBuilder();
@@ -1507,6 +1679,7 @@ namespace CfipClient
             sb.AppendLine("success=" + r.Success);
             sb.AppendLine("error=" + r.Error);
             sb.AppendLine("best=" + r.BestIp);
+            sb.AppendLine("bestcolo=" + r.BestColo);
             sb.AppendLine("score=" + r.BestScore.ToString("0"));
             sb.AppendLine("hosts=" + r.HostsIp);
             sb.AppendLine("candidates=" + r.Candidates);
@@ -1516,7 +1689,7 @@ namespace CfipClient
             foreach (var pr in r.Top)
                 sb.AppendLine("row=" + pr.Cand.Ip + "\t" + pr.Cand.Country + "\t" + pr.ConnectMs.ToString("0") +
                               "\t" + pr.TlsMs.ToString("0") + "\t" + pr.TtfbMs.ToString("0") + "\t" + pr.Score.ToString("0") +
-                              "\t" + (pr.SpeedKbps > 0 ? pr.SpeedKbps.ToString("0") : ""));
+                              "\t" + (pr.SpeedKbps > 0 ? pr.SpeedKbps.ToString("0") : "") + "\t" + pr.Colo);
             File.WriteAllText(Path(), sb.ToString(), new UTF8Encoding(false));
         }
     }
@@ -1609,6 +1782,750 @@ namespace CfipClient
         private static string Upstream(Config cfg)
         {
             return cfg.Str("githubWebProxyUpstream", "").TrimEnd('/');
+        }
+
+        /// <summary>当前使用的上游 IP（空表示走 DNS）。</summary>
+        private static string UpstreamIp()
+        {
+            lock (_ipLock) return _ipCurrent;
+        }
+
+        /// <summary>当前使用的上游 IP，供界面高亮用（空表示走 DNS）。</summary>
+        public static string SelectedIp()
+        {
+            return UpstreamIp();
+        }
+
+        /// <summary>手动指定 IP 时校验它能否访问 GitHub。失败时返回错误描述。</summary>
+        public static bool VerifyIp(Config cfg, Logger log, string ip, out string error)
+        {
+            _cfg = cfg;
+            _log = log;
+            error = "";
+            ip = (ip ?? "").Trim();
+            if (ip.Length == 0) { error = "IP 为空"; return false; }
+            string up = Upstream(cfg);
+            if (up.Length == 0) { error = "未配置 GitHub 代理上游"; return false; }
+            string upHost;
+            try { upHost = new Uri(up).Host; }
+            catch { error = "GitHub 代理上游地址无效: " + up; return false; }
+            if (string.IsNullOrEmpty(upHost)) { error = "GitHub 代理上游地址无效: " + up; return false; }
+            return VerifyGitHub(upHost, ip, out error);
+        }
+
+        /// <summary>手动指定上游 IP（IP 列表右键菜单）。返回 false 表示 IP 为空。</summary>
+        public static bool SetUpstreamIp(string ip, Logger log)
+        {
+            return SetUpstreamIp(ip, _cfg, log);
+        }
+
+        public static bool SetUpstreamIp(string ip, Config cfg, Logger log)
+        {
+            ip = (ip ?? "").Trim();
+            if (ip.Length == 0) return false;
+            IpReload(false);
+            lock (_ipLock)
+            {
+                int i = _ipList.FindIndex(delegate(string x) { return string.Equals(x, ip, StringComparison.Ordinal); });
+                if (i < 0) { _ipList.Insert(0, ip); i = 0; }
+                _ipIndex = i;
+                _ipCurrent = ip;
+                _ipInit = true;
+                _ipExhausted = false;
+                _ipDnsUntil = 0;
+                int dummy;
+                _ipSlowStreak.TryRemove(ip, out dummy);
+            }
+            if (cfg != null)
+            {
+                try { cfg.Set("githubWebProxyPinnedIp", ip); cfg.Save(); } catch { }
+            }
+            PoolClear();
+            if (log != null)
+                log.Write("[webproxy] 已指定并固定上游 IP " + ip + (IsRunning ? "（新连接立即生效）" : "（启动代理后生效）"));
+            return true;
+        }
+
+        /// <summary>手动指定的 IP 校验失败时取消固定并切下一个候选。</summary>
+        public static void RejectUpstreamIp(string ip, Config cfg, Logger log)
+        {
+            ip = (ip ?? "").Trim();
+            if (ip.Length == 0) return;
+            if (cfg != null && string.Equals(cfg.Str("githubWebProxyPinnedIp", "").Trim(), ip, StringComparison.OrdinalIgnoreCase))
+            {
+                try { cfg.Set("githubWebProxyPinnedIp", ""); cfg.Save(); } catch { }
+                if (log != null) log.Write("[webproxy] 固定 IP " + ip + " 校验失败，已取消固定");
+            }
+            IpFail(ip, "手动校验失败");
+        }
+
+        // ---- 上游 IP 池 ----
+        // 候选来自 state.ini 的测速结果（best + row 行，按得分排序）。
+        // 不做定时探测：真正发请求时连不上/TLS 失败/20 秒无响应，就判定该 IP 不可用，
+        // 按列表切下一个并立即重试本次请求；整个列表都失败才回落 DNS，5 分钟后随下一次请求重试列表。
+        private static readonly object _ipLock = new object();
+        private static List<string> _ipList = new List<string>();
+        private static int _ipIndex = -1;
+        private static string _ipCurrent = "";
+        private static bool _ipInit;
+        private static bool _ipExhausted;
+        private static long _ipDnsUntil;
+        private static DateTime _ipStamp = DateTime.MinValue;
+        private const int IpDnsRetryMs = 300000;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _ipSlowStreak =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        private static void IpReload(bool force)
+        {
+            var stamp = StateStore.Stamp();
+            if (!force && stamp == _ipStamp) return;
+            _ipStamp = stamp;
+            var list = StateStore.Rows();
+            var best = StateStore.BestIp();
+            if (best.Length > 0 && list.IndexOf(best) < 0) list.Insert(0, best);
+            string pinned = _cfg != null ? _cfg.Str("githubWebProxyPinnedIp", "").Trim() : "";
+            if (pinned.Length > 0 && list.IndexOf(pinned) < 0) list.Insert(0, pinned);
+            lock (_ipLock)
+            {
+                _ipList = list;
+                if (list.Count == 0) { _ipIndex = -1; _ipCurrent = ""; _ipInit = true; return; }
+                int i = _ipCurrent.Length > 0 ? list.IndexOf(_ipCurrent) : -1;
+                if (i >= 0) { _ipIndex = i; }
+                else if (!_ipInit || !_ipExhausted)
+                {
+                    int p = pinned.Length > 0 ? list.IndexOf(pinned) : -1;
+                    if (p >= 0) { _ipIndex = p; _ipCurrent = list[p]; }
+                    else { _ipIndex = 0; _ipCurrent = list[0]; }
+                }
+                _ipInit = true;
+            }
+        }
+
+        /// <summary>当前 IP 不可用：按列表切下一个，全部失败则回落 DNS。</summary>
+        private static void IpFail(string ip, string why)
+        {
+            string next;
+            int idx, total;
+            bool clearPin = false;
+            lock (_ipLock)
+            {
+                if (ip.Length > 0 && !string.Equals(ip, _ipCurrent, StringComparison.Ordinal)) return;
+                int dummy;
+                _ipSlowStreak.TryRemove(ip, out dummy);
+                _ipVerified.Remove(ip);
+                _ipVerifying.Remove(ip);
+                string pinned = _cfg != null ? _cfg.Str("githubWebProxyPinnedIp", "").Trim() : "";
+                clearPin = ip.Length > 0 && pinned.Length > 0 && string.Equals(pinned, ip, StringComparison.OrdinalIgnoreCase);
+                total = _ipList.Count;
+                idx = _ipIndex + 1;
+                if (total == 0 || idx >= total)
+                {
+                    _ipCurrent = "";
+                    _ipIndex = -1;
+                    _ipExhausted = true;
+                    _ipDnsUntil = DateTime.UtcNow.Ticks + IpDnsRetryMs * 10000L;
+                    idx = total;
+                }
+                else
+                {
+                    _ipIndex = idx;
+                    _ipCurrent = _ipList[idx];
+                }
+                next = _ipCurrent;
+            }
+            if (clearPin && _cfg != null)
+            {
+                try { _cfg.Set("githubWebProxyPinnedIp", ""); _cfg.Save(); } catch { }
+            }
+            PoolClear();
+            if (_log != null)
+                _log.Write("[webproxy] 上游 IP " + ip + " 不可用（" + why + "），切换到 " +
+                           (next.Length > 0 ? next + "（" + (idx + 1) + "/" + total + "）" : "DNS 解析，5 分钟后重试 IP 列表") +
+                           (clearPin ? "，已取消固定 IP" : ""));
+        }
+
+        /// <summary>当前 IP 首字节连续过慢时自动切下一个候选，避免“能连但很慢”只能手动切换。</summary>
+        private static void NoteUpstreamTtfb(string ip, int status, long ttfbMs, Logger log)
+        {
+            if (ip == null || ip.Length == 0) return;
+            if (status == 0 || status == 101 || status == 403 || status == 429 || status == 502 || status == 503) return;
+            int limitMs = _cfg != null ? Math.Max(1500, _cfg.Int("githubSlowTtfbMs", 5000)) : 5000;
+            int dummy;
+            if (ttfbMs < limitMs)
+            {
+                _ipSlowStreak.TryRemove(ip, out dummy);
+                return;
+            }
+            int n = _ipSlowStreak.AddOrUpdate(ip, 1, delegate(string k, int v) { return v + 1; });
+            int limit = _cfg != null ? Math.Max(1, _cfg.Int("githubSlowFails", 2)) : 2;
+            if (n >= limit)
+            {
+                _ipSlowStreak.TryRemove(ip, out dummy);
+                if (log != null)
+                    log.Write("[webproxy] IP " + ip + " 连续 " + n + " 次首字节超过 " + limitMs +
+                              "ms（本次 " + ttfbMs + "ms），自动切换下一个");
+                IpFail(ip, "连续响应慢");
+            }
+            else if (log != null)
+            {
+                log.Write("[webproxy] IP " + ip + " 响应慢（TTFB " + ttfbMs + "ms，" + n + "/" + limit + "）");
+            }
+        }
+
+        /// <summary>整个列表都失败过：过了冷却期，下一次连接重新从第一个候选开始试。</summary>
+        private static void IpRetryIfDue()
+        {
+            string first = "";
+            int total = 0;
+            lock (_ipLock)
+            {
+                if (!_ipExhausted || _ipCurrent.Length > 0) return;
+                if (_ipDnsUntil > 0 && DateTime.UtcNow.Ticks < _ipDnsUntil) return;
+                _ipExhausted = false;
+                _ipDnsUntil = 0;
+                if (_ipList.Count > 0) { _ipIndex = 0; _ipCurrent = _ipList[0]; first = _ipCurrent; total = _ipList.Count; }
+            }
+            if (first.Length > 0 && _log != null)
+                _log.Write("[webproxy] 重新尝试优选 IP " + first + "（" + total + " 个候选）");
+        }
+
+        // ---- 上游连接复用 ----
+        // 每个请求都重新 TCP+TLS 握手到 Cloudflare 约 0.4s，一次页面几十个资源时这就是主要开销。
+        // 复用要求精确知道响应体边界，所以按 Content-Length / chunked 拷贝，绝不能读到 EOF 再用。
+        private sealed class UpConn
+        {
+            public TcpClient Tcp;
+            public SslStream Ssl;
+            public string Key;
+            public string Ip;
+            public long LastUsed;
+            public bool Reused;
+        }
+
+        private static readonly List<UpConn> _pool = new List<UpConn>();
+        private static readonly object _poolLock = new object();
+        private const int PoolMax = 12;
+        private const int PoolIdleTicks = 60 * 1000 * 10000;   // 60s
+
+        private static void PoolClose(UpConn c)
+        {
+            if (c == null) return;
+            try { if (c.Ssl != null) c.Ssl.Dispose(); } catch { }
+            try { if (c.Tcp != null) c.Tcp.Close(); } catch { }
+        }
+
+        private static bool PoolAlive(UpConn c)
+        {
+            try
+            {
+                var s = c.Tcp.Client;
+                if (s == null || !s.Connected) return false;
+                // 有可读数据说明对面提前关了连接或来了意外报文，别复用
+                return !(s.Poll(0, SelectMode.SelectRead) && s.Available == 0);
+            }
+            catch { return false; }
+        }
+
+        private static UpConn PoolTake(string key)
+        {
+            lock (_poolLock)
+            {
+                for (int i = _pool.Count - 1; i >= 0; i--)
+                {
+                    var c = _pool[i];
+                    if (!string.Equals(c.Key, key, StringComparison.Ordinal)) continue;
+                    _pool.RemoveAt(i);
+                    if (DateTime.UtcNow.Ticks - c.LastUsed > PoolIdleTicks || !PoolAlive(c)) { PoolClose(c); continue; }
+                    return c;
+                }
+            }
+            return null;
+        }
+
+        private static void PoolGive(UpConn c)
+        {
+            if (c == null) return;
+            string cur = UpstreamIp();
+            if (c.Ip.Length > 0 && !string.Equals(c.Ip, cur, StringComparison.Ordinal))
+            {
+                PoolClose(c);
+                return;
+            }
+            c.LastUsed = DateTime.UtcNow.Ticks;
+            lock (_poolLock)
+            {
+                if (_running && _pool.Count < PoolMax) { _pool.Add(c); return; }
+            }
+            PoolClose(c);
+        }
+
+        private static void PoolClear()
+        {
+            lock (_poolLock)
+            {
+                foreach (var c in _pool) PoolClose(c);
+                _pool.Clear();
+            }
+        }
+
+        /// <summary>取一条到上游的连接：优先复用池内的，否则按优选 IP 新建（失败回落 DNS）。</summary>
+        private static UpConn UpstreamConn(string upHost)
+        {
+            return UpstreamConn(upHost, true);
+        }
+
+        private static UpConn UpstreamConn(string upHost, bool allowPool)
+        {
+            IpReload(false);
+            IpRetryIfDue();
+            var ip = UpstreamIp();
+            var key = upHost + "|" + ip;
+            if (allowPool)
+            {
+                var pooled = PoolTake(key);
+                if (pooled != null) { pooled.Reused = true; return pooled; }
+            }
+
+            Exception last = null;
+            var tried = new List<string>();
+            for (int round = 0; round < 4; round++)
+            {
+                ip = UpstreamIp();
+                if (ip.Length > 0 && tried.Contains(ip)) break;
+                if (ip.Length == 0)
+                {
+                    // 没有可用 IP：直接走 DNS
+                    UpConn dns;
+                    Exception derr;
+                    dns = DialOne(upHost, upHost, 8000, out derr);
+                    if (dns != null)
+                    {
+                        dns.Key = upHost + "|";
+                        dns.Ip = "";
+                        return dns;
+                    }
+                    throw derr ?? new Exception("无法连接上游 " + upHost);
+                }
+                tried.Add(ip);
+                string hedge = IpNext(ip);
+                if (hedge.Length > 0) tried.Add(hedge);
+                if (!IpVerified(ip) && IpClaimVerify(ip))
+                {
+                    // 换个 IP 第一次用时，先用独立连接确认它真能取到 GitHub 内容
+                    if (VerifyGitHub(upHost, ip))
+                    {
+                        IpMarkVerified(ip);
+                    }
+                    else
+                    {
+                        IpUnclaimVerify(ip);
+                        IpFail(ip, "GitHub 校验未通过");
+                        last = new Exception("GitHub 校验未通过 " + ip);
+                        continue;
+                    }
+                }
+                string usedIp;
+                var nc = DialHedged(upHost, ip, hedge, out usedIp, out last);
+                if (nc != null)
+                {
+                    nc.Key = upHost + "|" + usedIp;
+                    nc.Ip = usedIp;
+                    if (!string.Equals(usedIp, ip, StringComparison.Ordinal))
+                        IpFail(ip, "1 秒没连上");
+                    return nc;
+                }
+                IpFail(ip, last != null ? last.Message : "连接失败");
+            }
+            throw last != null ? last : new Exception("无法连接上游 " + upHost);
+        }
+
+        /// <summary>当前 IP 之后的下一个候选，用来抢连。</summary>
+        private static string IpNext(string ip)
+        {
+            lock (_ipLock)
+            {
+                int i = _ipList.IndexOf(ip);
+                return (i >= 0 && i + 1 < _ipList.Count) ? _ipList[i + 1] : "";
+            }
+        }
+
+        // ---- IP 可用性校验 ----
+        // 只证明「能连上、TLS 正常」不够：边缘 IP 可能连得上却取不到 GitHub 内容。
+        // 每个 IP 第一次用到时，先走 worker 拉一次 github.com/robots.txt，通过才放行。
+        private static readonly HashSet<string> _ipVerified = new HashSet<string>();
+        private static readonly HashSet<string> _ipVerifying = new HashSet<string>();
+
+        private static bool IpVerified(string ip)
+        {
+            lock (_ipLock) return _ipVerified.Contains(ip);
+        }
+
+        /// <summary>认领校验：同一个 IP 只让一个线程去校验，其它线程直接放行不等。</summary>
+        private static bool IpClaimVerify(string ip)
+        {
+            lock (_ipLock)
+            {
+                if (_ipVerified.Contains(ip)) return false;
+                return _ipVerifying.Add(ip);
+            }
+        }
+
+        private static void IpMarkVerified(string ip)
+        {
+            lock (_ipLock)
+            {
+                _ipVerifying.Remove(ip);
+                _ipVerified.Add(ip);
+            }
+        }
+
+        private static void IpUnclaimVerify(string ip)
+        {
+            lock (_ipLock) _ipVerifying.Remove(ip);
+        }
+
+        /// <summary>校验走 worker 的哪个地址：取配置里的「GitHub 校验路径」，转成 worker 的 /https://host/path 形式。</summary>
+        private static string VerifyTarget()
+        {
+            string raw = _cfg != null ? _cfg.Str("githubCheckPath", "").Trim() : "";
+            if (raw.Length == 0) raw = "https://api.github.com/rate_limit";
+            if (raw.StartsWith("/"))
+            {
+                string ph = _cfg != null ? _cfg.Str("probeHost", "").Trim() : "";
+                raw = "https://" + (ph.Length > 0 ? ph : "github.com") + raw;
+            }
+            else if (!raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                     !raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                raw = "https://github.com/" + raw.TrimStart('/');
+            }
+            return "/" + raw;
+        }
+
+        private static bool VerifyGitHub(string upHost, string ip)
+        {
+            string error;
+            return VerifyGitHub(upHost, ip, out error);
+        }
+
+        private static bool VerifyGitHub(string upHost, string ip, out string error)
+        {
+            error = "";
+            UpConn nc = null;
+            string target = VerifyTarget();
+            try
+            {
+                Exception derr;
+                nc = DialOne(upHost, ip, 3000, out derr);
+                if (nc == null)
+                {
+                    error = derr != null ? derr.Message : "连接超时";
+                    if (_log != null) _log.Write("[webproxy] IP " + ip + " 校验连不上: " + error);
+                    return false;
+                }
+                nc.Ssl.ReadTimeout = 6000;
+                nc.Ssl.WriteTimeout = 20000;
+                var req = Encoding.ASCII.GetBytes(
+                    "GET " + target + " HTTP/1.1\r\nHost: " + upHost +
+                    "\r\nUser-Agent: cfip-client\r\nAccept: */*\r\nAccept-Encoding: identity" +
+                    "\r\nConnection: close\r\n\r\n");
+                nc.Ssl.Write(req, 0, req.Length);
+                nc.Ssl.Flush();
+                var head = ReadHeaders(nc.Ssl, 16384);
+                if (head == null)
+                {
+                    error = "无响应";
+                    if (_log != null) _log.Write("[webproxy] IP " + ip + " 校验无响应，换下一个");
+                    return false;
+                }
+                var m = Regex.Match(Encoding.ASCII.GetString(head), "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
+                if (!m.Success)
+                {
+                    error = "响应格式异常";
+                    return false;
+                }
+                int code = int.Parse(m.Groups["c"].Value);
+                bool ok = code >= 200 && code < 400;
+                if (!ok) error = "HTTP " + code;
+                if (_log != null)
+                    _log.Write("[webproxy] IP " + ip + " GitHub 校验 " + code + "（" + target.TrimStart('/') + "）" +
+                               (ok ? "，通过" : "，未通过"));
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                if (_log != null) _log.Write("[webproxy] IP " + ip + " GitHub 校验异常: " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                if (nc != null) PoolClose(nc);
+            }
+        }
+
+        /// <summary>拨号 + TLS 握手（SNI/证书按域名）。失败返回 null。</summary>
+        private static UpConn FinishDial(string upHost, TcpClient tcp, IAsyncResult ar, out Exception err)
+        {
+            err = null;
+            var nc = new UpConn();
+            nc.Tcp = tcp;
+            try
+            {
+                nc.Tcp.EndConnect(ar);
+                nc.Ssl = new SslStream(nc.Tcp.GetStream(), false);
+                nc.Ssl.ReadTimeout = 20000;
+                nc.Ssl.WriteTimeout = 120000;
+                // TLS 握手也设上限：TCP 通但握手无响应的 IP（半死不活）不能拖住整个请求
+                var tls = nc.Ssl.BeginAuthenticateAsClient(upHost, null, null);
+                if (!tls.AsyncWaitHandle.WaitOne(3000))
+                {
+                    err = new TimeoutException("TLS 握手超时 " + upHost);
+                    PoolClose(nc);
+                    return null;
+                }
+                nc.Ssl.EndAuthenticateAsClient(tls);   // SNI 与证书校验都用域名
+                return nc;
+            }
+            catch (Exception ex)
+            {
+                err = ex;
+                PoolClose(nc);
+                return null;
+            }
+        }
+
+        private static UpConn DialOne(string upHost, string dial, int timeoutMs, out Exception err)
+        {
+            err = null;
+            var tcp = new TcpClient();
+            tcp.ReceiveTimeout = 30000;
+            tcp.SendTimeout = 120000;
+            var ar = tcp.BeginConnect(dial, 443, null, null);
+            if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+            {
+                try { tcp.Close(); } catch { }
+                err = new TimeoutException("连接上游超时 " + dial + ":443");
+                return null;
+            }
+            return FinishDial(upHost, tcp, ar, out err);
+        }
+
+        /// <summary>
+        /// 优先 IP 拨号：主 IP 1 秒没连上就同时去拨列表里的下一个，谁先连上就用谁，
+        /// 避免一个坏 IP 把第一条请求拖满超时。
+        /// </summary>
+        private static UpConn DialHedged(string upHost, string ip, string hedge, out string usedIp, out Exception err)
+        {
+            usedIp = "";
+            err = null;
+            var a = new TcpClient();
+            a.ReceiveTimeout = 30000;
+            a.SendTimeout = 120000;
+            var arA = a.BeginConnect(ip, 443, null, null);
+            TcpClient b = null;
+            IAsyncResult arB = null;
+            long t0 = Environment.TickCount;
+            bool doneA = false, doneB = false;
+            try
+            {
+                while (true)
+                {
+                    doneA = arA.AsyncWaitHandle.WaitOne(0);
+                    if (arB != null) doneB = arB.AsyncWaitHandle.WaitOne(0);
+                    if (doneA || doneB) break;
+                    long el = Environment.TickCount - t0;
+                    if (arB == null && hedge.Length > 0 && el >= 1000)
+                    {
+                        b = new TcpClient();
+                        b.ReceiveTimeout = 30000;
+                        b.SendTimeout = 120000;
+                        arB = b.BeginConnect(hedge, 443, null, null);
+                    }
+                    if (el >= 2200) break;
+                    Thread.Sleep(10);
+                }
+                if (doneA)
+                {
+                    var na = FinishDial(upHost, a, arA, out err);
+                    if (na != null)
+                    {
+                        usedIp = ip;
+                        a = null;
+                        return na;
+                    }
+                }
+                // 主 IP 连上了但 TLS 不通：别再等它，立刻补拨备用
+                if (arB == null && hedge.Length > 0)
+                {
+                    b = new TcpClient();
+                    b.ReceiveTimeout = 30000;
+                    b.SendTimeout = 120000;
+                    arB = b.BeginConnect(hedge, 443, null, null);
+                }
+                if (arB != null && arB.AsyncWaitHandle.WaitOne(2000))
+                {
+                    var nb = FinishDial(upHost, b, arB, out err);
+                    if (nb != null)
+                    {
+                        usedIp = hedge;
+                        b = null;
+                        return nb;
+                    }
+                }
+                if (err == null) err = new TimeoutException("连接上游超时 " + ip + ":443");
+                return null;
+            }
+            finally
+            {
+                try { if (a != null) a.Close(); } catch { }
+                try { if (b != null) b.Close(); } catch { }
+            }
+        }
+
+        private static string ReadLineCrLf(Stream s)
+        {
+            var ms = new MemoryStream();
+            while (ms.Length < 8192)
+            {
+                int b = s.ReadByte();
+                if (b < 0) return null;
+                if (b == '\n')
+                {
+                    var arr = ms.ToArray();
+                    int len = arr.Length;
+                    if (len > 0 && arr[len - 1] == '\r') len--;
+                    return Encoding.ASCII.GetString(arr, 0, len);
+                }
+                ms.WriteByte((byte)b);
+            }
+            return null;
+        }
+
+        private static void AddSnip(StringBuilder snip, byte[] buf, int n, bool want)
+        {
+            if (!want || snip == null || snip.Length >= 200) return;
+            for (int i = 0; i < n && snip.Length < 200; i++)
+            {
+                char ch = (char)buf[i];
+                if (ch == '\r' || ch == '\n' || ch == '\t')
+                {
+                    if (snip.Length > 0 && snip[snip.Length - 1] != ' ') snip.Append(' ');
+                }
+                else if (ch >= 0x20 && ch < 0x7F) snip.Append(ch);
+                else if (ch >= 0x80) snip.Append('?');
+            }
+        }
+
+        /// <summary>原样转发 chunked 分帧（浏览器或上游自己解析），返回 false 表示流已断。</summary>
+        private static bool RelayChunked(Stream src, Stream dst, ref long logBytes, StringBuilder snip, bool wantBody)
+        {
+            var buf = new byte[65536];
+            while (true)
+            {
+                var line = ReadLineCrLf(src);
+                if (line == null) return false;
+                var szHex = line.Trim();
+                int semi = szHex.IndexOf(';');
+                if (semi > 0) szHex = szHex.Substring(0, semi);
+                int size;
+                if (!int.TryParse(szHex, System.Globalization.NumberStyles.HexNumber, null, out size)) return false;
+                var lb = Encoding.ASCII.GetBytes(line + "\r\n");
+                dst.Write(lb, 0, lb.Length);
+                dst.Flush();
+                if (size > 0)
+                {
+                    int left = size;
+                    while (left > 0)
+                    {
+                        int n = src.Read(buf, 0, Math.Min(buf.Length, left));
+                        if (n <= 0) return false;
+                        dst.Write(buf, 0, n);
+                        dst.Flush();
+                        left -= n;
+                        logBytes += n;
+                        Interlocked.Add(ref TotalBytes, n);
+                        AddSnip(snip, buf, n, wantBody);
+                    }
+                    var crlf = new byte[2];
+                    ReadFull(src, crlf, 2);
+                    dst.Write(crlf, 0, 2);
+                    dst.Flush();
+                    continue;
+                }
+                // 末尾 chunk：后面跟 trailer，读到空行为止
+                while (true)
+                {
+                    var tl = ReadLineCrLf(src);
+                    if (tl == null) return false;
+                    var tb = Encoding.ASCII.GetBytes(tl + "\r\n");
+                    dst.Write(tb, 0, tb.Length);
+                    if (tl.Length == 0) break;
+                }
+                dst.Flush();
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 按上游头部的 framing 精确搬运响应体，返回 true 表示连接边界干净、可以放回池里复用。
+        /// </summary>
+        private static bool CopyBody(Stream src, Stream dst, string headText, ref long logBytes, StringBuilder snip, bool wantBody, bool noBody)
+        {
+            if (noBody) return true;   // HEAD：有 Content-Length 但没有实体，不能等
+            int status = 0;
+            var sm = Regex.Match(headText ?? "", "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
+            if (sm.Success) int.TryParse(sm.Groups["c"].Value, out status);
+            if (status == 204 || status == 304 || (status >= 100 && status < 200)) return true;
+
+            string te = null, clv = null, conn = null;
+            var lines = (headText ?? "").Split(new[] { "\r\n" }, StringSplitOptions.None);
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int c = lines[i].IndexOf(':');
+                if (c <= 0) continue;
+                var name = lines[i].Substring(0, c).Trim();
+                var val = lines[i].Substring(c + 1).Trim();
+                if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) te = val;
+                else if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) clv = val;
+                else if (name.Equals("Connection", StringComparison.OrdinalIgnoreCase)) conn = val;
+            }
+            bool keepAlive = !(te == null && conn != null && conn.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0);
+
+            if (te != null && te.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
+                return RelayChunked(src, dst, ref logBytes, snip, wantBody);
+
+            long len;
+            if (clv != null && long.TryParse(clv, out len) && len >= 0)
+            {
+                var buf = new byte[65536];
+                long left = len;
+                while (left > 0)
+                {
+                    int n = src.Read(buf, 0, (int)Math.Min(buf.Length, left));
+                    if (n <= 0) return false;
+                    dst.Write(buf, 0, n);
+                    dst.Flush();
+                    left -= n;
+                    logBytes += n;
+                    Interlocked.Add(ref TotalBytes, n);
+                    AddSnip(snip, buf, n, wantBody);
+                }
+                return keepAlive;
+            }
+
+            // 既没有 Content-Length 也没有 chunked：只能读到 EOF，连接肯定不能复用
+            var buf2 = new byte[65536];
+            int m2;
+            while ((m2 = src.Read(buf2, 0, buf2.Length)) > 0)
+            {
+                dst.Write(buf2, 0, m2);
+                dst.Flush();
+                logBytes += m2;
+                Interlocked.Add(ref TotalBytes, m2);
+                AddSnip(snip, buf2, m2, wantBody);
+            }
+            return false;
         }
 
         public static string Mode(Config cfg)
@@ -1710,6 +2627,13 @@ namespace CfipClient
 
                 log.Write("[webproxy] 已启动 127.0.0.1:" + cfg.Int("githubWebProxyPort", 443) +
                           "（模式 " + Mode(cfg) + "，系统代理 127.0.0.1:" + _proxyPort + "）-> " + Upstream(cfg));
+                IpReload(true);
+                var upIp = UpstreamIp();
+                int ipTotal;
+                lock (_ipLock) ipTotal = _ipList.Count;
+                log.Write("[webproxy] 上游" + (upIp.Length > 0
+                    ? "使用优选 IP " + upIp + "（候选 " + ipTotal + " 个，请求失败自动切换；SNI/证书仍按域名校验）"
+                    : "按 DNS 解析（本地还没有测速结果）"));
                 return true;
             }
         }
@@ -1720,6 +2644,7 @@ namespace CfipClient
             {
                 if (!_running) return;
                 _running = false;
+                PoolClear();
                 try { if (_listener != null) _listener.Stop(); } catch { }
                 try { if (_proxyListener != null) _proxyListener.Stop(); } catch { }
                 _listener = null;
@@ -2097,6 +3022,7 @@ namespace CfipClient
             var host = "github.com";
             var forward = new StringBuilder();
             int contentLen = 0;
+            bool reqChunked = false;
             for (int i = 1; i < lines.Length; i++)
             {
                 var ln = lines[i];
@@ -2113,6 +3039,8 @@ namespace CfipClient
                     int n;
                     if (int.TryParse(val, out n)) contentLen = n;
                 }
+                if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) &&
+                    val.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0) reqChunked = true;
                 forward.Append(name).Append(": ").Append(val).Append("\r\n");
             }
 
@@ -2141,69 +3069,111 @@ namespace CfipClient
             sb.Append(method).Append(' ').Append(upPath).Append(" HTTP/1.1\r\n");
             sb.Append("Host: ").Append(upHost).Append("\r\n");
             sb.Append(forward.ToString());
-            sb.Append("Connection: close\r\n\r\n");
+            sb.Append("Connection: keep-alive\r\n\r\n");
 
-            using (var tcp = new TcpClient())
+            var outHead = Encoding.ASCII.GetBytes(sb.ToString());
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                tcp.Connect(upHost, 443);
-                tcp.ReceiveTimeout = 120000;
-                tcp.SendTimeout = 120000;
-                using (var ns = new SslStream(tcp.GetStream(), false))
+                string retryWhy = null;
+                var conn = UpstreamConn(upHost);
+                bool reuse = false;
+                try
                 {
-                    ns.AuthenticateAsClient(upHost);
-                    var outHead = Encoding.ASCII.GetBytes(sb.ToString());
-                    ns.Write(outHead, 0, outHead.Length);
-                    if (body != null && body.Length > 0) ns.Write(body, 0, body.Length);
-                    ns.Flush();
+                    var ns = conn.Ssl;
+                    byte[] resHeadBytes = null;
+                    long ttfbMs = 0;
+                    for (int h = 0; h < 2 && resHeadBytes == null; h++)
+                    {
+                        ns = conn.Ssl;
+                        ns.ReadTimeout = 20000;   // 首字节上限，别让浏览器陪着等 120s
+                        ns.Write(outHead, 0, outHead.Length);
+                        if (reqChunked)
+                        {
+                            long dummy = 0;
+                            RelayChunked(ssl, ns, ref dummy, null, false);
+                        }
+                        else if (body != null && body.Length > 0)
+                        {
+                            ns.Write(body, 0, body.Length);
+                        }
+                        ns.Flush();
 
-                    var resHeadBytes = ReadHeaders(ns, 65536);
+                        var headSw = System.Diagnostics.Stopwatch.StartNew();
+                        resHeadBytes = ReadHeaders(ns, 65536);
+                        ttfbMs = headSw.ElapsedMilliseconds;
+                        if (resHeadBytes != null) break;
+
+                        // 20 秒没拿到响应头：复用的连接被对端关了，或这个上游 IP 不通
+                        bool stale = conn.Reused;
+                        string badIp = conn.Ip;
+                        PoolClose(conn);
+                        bool idem = !reqChunked &&
+                            (method.Equals("GET", StringComparison.OrdinalIgnoreCase) ||
+                             method.Equals("HEAD", StringComparison.OrdinalIgnoreCase));
+                        if (!stale)
+                        {
+                            if (badIp.Length == 0 || !idem) break;
+                            IpFail(badIp, "20 秒无响应");
+                        }
+                        if (h == 1 || reqChunked) break;
+                        conn = UpstreamConn(upHost, false);
+                    }
                     if (resHeadBytes == null) return;
                     var resHeadText = Encoding.ASCII.GetString(resHeadBytes);
                     var stm = Regex.Match(resHeadText, "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
                     if (stm.Success) logStatus = stm.Groups["c"].Value;
-                    if (logStatus == "101")
+                    int code = 0;
+                    if (stm.Success) int.TryParse(logStatus, out code);
+                    bool retryable = stm.Success &&
+                        (logStatus == "403" || logStatus == "429" || logStatus == "502" || logStatus == "503");
+                    if (retryable && !reqChunked && attempt < 2)
                     {
-                        // WebSocket 握手成功：头部原样回传（必须保留 Upgrade/Connection），之后双向直通
-                        if (_log != null) _log.Write("[webproxy][dbg] websocket 已升级 target=" + target);
-                        ssl.Write(resHeadBytes, 0, resHeadBytes.Length);
-                        ssl.Flush();
-                        Tunnel(ssl, ns);
-                        return;
+                        retryWhy = logStatus;
                     }
-                    if (_log != null && forward.ToString().IndexOf("Upgrade: websocket", StringComparison.OrdinalIgnoreCase) >= 0)
-                        _log.Write("[webproxy] websocket 升级失败 " + logStatus + "  target=" + target);
-                    var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
-                    ssl.Write(resOut, 0, resOut.Length);
-                    ssl.Flush();
-
-                    int code;
-                    bool wantBody = int.TryParse(logStatus, out code) && (code >= 500 || code == 429);
-                    var snip = new StringBuilder();
-                    var buf = new byte[65536];
-                    int n2;
-                    while ((n2 = ns.Read(buf, 0, buf.Length)) > 0)
+                    else
                     {
-                        ssl.Write(buf, 0, n2);
-                        ssl.Flush();
-                        logBytes += n2;
-                        Interlocked.Add(ref TotalBytes, n2);
-                        if (wantBody && snip.Length < 200)
+                        if (retryable && conn.Ip.Length > 0)
+                            IpFail(conn.Ip, "HTTP " + logStatus);
+                        else if (stm.Success && conn.Ip.Length > 0)
+                            NoteUpstreamTtfb(conn.Ip, code, ttfbMs, _log);
+                        if (logStatus == "101")
                         {
-                            for (int i = 0; i < n2 && snip.Length < 200; i++)
-                            {
-                                char ch = (char)buf[i];
-                                if (ch == '\r' || ch == '\n' || ch == '\t')
-                                {
-                                    if (snip.Length > 0 && snip[snip.Length - 1] != ' ') snip.Append(' ');
-                                }
-                                else if (ch >= 0x20 && ch < 0x7F) snip.Append(ch);
-                                else if (ch >= 0x80) snip.Append('?');
-                            }
+                            // WebSocket 握手成功：头部原样回传（必须保留 Upgrade/Connection），之后双向直通
+                            if (_log != null) _log.Write("[webproxy][dbg] websocket 已升级 target=" + target);
+                            ssl.Write(resHeadBytes, 0, resHeadBytes.Length);
+                            ssl.Flush();
+                            Tunnel(ssl, ns);
+                            return;
                         }
+                        if (_log != null && forward.ToString().IndexOf("Upgrade: websocket", StringComparison.OrdinalIgnoreCase) >= 0)
+                            _log.Write("[webproxy] websocket 升级失败 " + logStatus + "  target=" + target);
+                        var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
+                        ssl.Write(resOut, 0, resOut.Length);
+                        ssl.Flush();
+
+                        bool wantBody = code >= 500 || code == 429;
+                        var snip = new StringBuilder();
+                        ns.ReadTimeout = 120000;
+                        reuse = CopyBody(ns, ssl, resHeadText, ref logBytes, snip, wantBody,
+                            method.Equals("HEAD", StringComparison.OrdinalIgnoreCase));
+                        if (wantBody && snip.Length > 0 && _log != null)
+                            _log.Write("[webproxy] " + logStatus + " 响应体: " + snip.ToString().Trim() + "  target=" + target);
                     }
-                    if (wantBody && snip.Length > 0 && _log != null)
-                        _log.Write("[webproxy] " + logStatus + " 响应体: " + snip.ToString().Trim() + "  target=" + target);
                 }
+                catch
+                {
+                    reuse = false;
+                    throw;
+                }
+                finally
+                {
+                    if (reuse) PoolGive(conn); else PoolClose(conn);
+                }
+                if (retryWhy == null) return;
+                if (conn.Ip.Length > 0) IpFail(conn.Ip, "HTTP " + retryWhy);
+                if (_log != null)
+                    _log.Write("[webproxy] 上游 " + retryWhy + "，切换 IP 后重试第 " + (attempt + 2) + " 次: " + logHost + logTarget);
+                Thread.Sleep(400);
             }
         }
 
@@ -2355,6 +3325,7 @@ namespace CfipClient
                     var host = "github.com";
                     var forward = new StringBuilder();
                     int contentLen = 0;
+                    bool reqChunked = false;
                     for (int i = 1; i < lines.Length; i++)
                     {
                         var ln = lines[i];
@@ -2371,6 +3342,8 @@ namespace CfipClient
                             int n;
                             if (int.TryParse(val, out n)) contentLen = n;
                         }
+                        if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) &&
+                            val.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0) reqChunked = true;
                         forward.Append(name).Append(": ").Append(val).Append("\r\n");
                     }
 
@@ -2399,65 +3372,89 @@ namespace CfipClient
                     sb.Append(method).Append(' ').Append(upPath).Append(" HTTP/1.1\r\n");
                     sb.Append("Host: ").Append(upHost).Append("\r\n");
                     sb.Append(forward.ToString());
-                    sb.Append("Connection: close\r\n\r\n");
+                    sb.Append("Connection: keep-alive\r\n\r\n");
 
                     for (int attempt = 0; attempt < 3; attempt++)
                     {
-                    using (var tcp = new TcpClient())
-                    {
-                        tcp.Connect(upHost, 443);
-                        tcp.ReceiveTimeout = 120000;
-                        tcp.SendTimeout = 120000;
-                        using (var ns = new SslStream(tcp.GetStream(), false))
+                        string retryWhy = null;
+                        var conn = UpstreamConn(upHost);
+                        bool reuse = false;
+                        try
                         {
-                            ns.AuthenticateAsClient(upHost);
+                            var ns = conn.Ssl;
+                            ns.ReadTimeout = 20000;
                             var outHead = Encoding.ASCII.GetBytes(sb.ToString());
                             ns.Write(outHead, 0, outHead.Length);
                             if (body != null && body.Length > 0) ns.Write(body, 0, body.Length);
+                            if (reqChunked)
+                            {
+                                long dummy = 0;
+                                RelayChunked(ssl, ns, ref dummy, null, false);
+                            }
                             ns.Flush();
 
+                            var headSw = System.Diagnostics.Stopwatch.StartNew();
                             var resHeadBytes = ReadHeaders(ns, 65536);
-                            if (resHeadBytes == null) return;
+                            long ttfbMs = headSw.ElapsedMilliseconds;
+                            if (resHeadBytes == null)
+                            {
+                                if (!conn.Reused && conn.Ip.Length > 0 && !reqChunked)
+                                IpFail(conn.Ip, "20 秒无响应");
+                                return;
+                            }
                             var resHeadText = Encoding.ASCII.GetString(resHeadBytes);
                             var stm = Regex.Match(resHeadText, "^HTTP/[\\d.]+\\s+(?<c>\\d{3})");
                             if (stm.Success) logStatus = stm.Groups["c"].Value;
-                            if (stm.Success && attempt < 2 &&
-                                (logStatus == "403" || logStatus == "429" || logStatus == "502" || logStatus == "503"))
+                            int code = 0;
+                            if (stm.Success) int.TryParse(logStatus, out code);
+                            bool retryable = stm.Success &&
+                                (logStatus == "403" || logStatus == "429" || logStatus == "502" || logStatus == "503");
+                            if (retryable && !reqChunked && attempt < 2)
                             {
-                                _log.Write("[webproxy] 上游 " + logStatus + "，重试第 " + (attempt + 2) + " 次: " + logHost + logTarget);
-                                Thread.Sleep(600);
-                                continue;
+                                retryWhy = logStatus;
                             }
-                            if (logStatus == "403")
+                            else
                             {
-                                var dbg = sb.ToString().Replace("\r\n", " | ");
-                                if (dbg.Length > 700) dbg = dbg.Substring(0, 700);
-                                _log.Write("[webproxy][dbg] 403 上游请求头: " + dbg);
-                            }
-                            if (logStatus == "101")
-                            {
-                                // WebSocket 握手成功：头部原样回传，之后双向直通
-                                ssl.Write(resHeadBytes, 0, resHeadBytes.Length);
+                                if (retryable && conn.Ip.Length > 0)
+                                    IpFail(conn.Ip, "HTTP " + logStatus);
+                                else if (stm.Success && conn.Ip.Length > 0)
+                                    NoteUpstreamTtfb(conn.Ip, code, ttfbMs, _log);
+                                if (logStatus == "403")
+                                {
+                                    var dbg = sb.ToString().Replace("\r\n", " | ");
+                                    if (dbg.Length > 700) dbg = dbg.Substring(0, 700);
+                                    _log.Write("[webproxy][dbg] 403 上游请求头: " + dbg);
+                                }
+                                if (logStatus == "101")
+                                {
+                                    // WebSocket 握手成功：头部原样回传，之后双向直通
+                                    ssl.Write(resHeadBytes, 0, resHeadBytes.Length);
+                                    ssl.Flush();
+                                    Tunnel(ssl, ns);
+                                    return;
+                                }
+                                var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
+                                ssl.Write(resOut, 0, resOut.Length);
                                 ssl.Flush();
-                                Tunnel(ssl, ns);
-                                return;
-                            }
-                            var resOut = Encoding.ASCII.GetBytes(RewriteResponse(resHeadText, host));
-                            ssl.Write(resOut, 0, resOut.Length);
-                            ssl.Flush();
 
-                            var buf = new byte[65536];
-                            int n2;
-                            while ((n2 = ns.Read(buf, 0, buf.Length)) > 0)
-                            {
-                                ssl.Write(buf, 0, n2);
-                                ssl.Flush();
-                                logBytes += n2;
-                                Interlocked.Add(ref TotalBytes, n2);
+                                ns.ReadTimeout = 120000;
+                                reuse = CopyBody(ns, ssl, resHeadText, ref logBytes, null, false,
+                                    method.Equals("HEAD", StringComparison.OrdinalIgnoreCase));
                             }
                         }
-                    }
-                    break;
+                        catch
+                        {
+                            reuse = false;
+                            throw;
+                        }
+                        finally
+                        {
+                            if (reuse) PoolGive(conn); else PoolClose(conn);
+                        }
+                        if (retryWhy == null) break;
+                        if (conn.Ip.Length > 0) IpFail(conn.Ip, "HTTP " + retryWhy);
+                        _log.Write("[webproxy] 上游 " + retryWhy + "，切换 IP 后重试第 " + (attempt + 2) + " 次: " + logHost + logTarget);
+                        Thread.Sleep(400);
                     }
                 }
             }
@@ -2769,6 +3766,53 @@ namespace CfipClient
         }
     }
 
+    // 代理清理看门狗：主进程无论正常退出还是被强杀，都由这个子进程清理系统代理
+    internal static class ProxyGuard
+    {
+        private const string MutexName = "Global\\cfip-client-guard";
+
+        public static void Start(Config cfg, Logger log)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(Application.ExecutablePath,
+                    "--proxy-guard " + Process.GetCurrentProcess().Id + " --port " + cfg.Int("githubProxyPort", 8080));
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                Process.Start(psi);
+            }
+            catch (Exception ex) { log.Write("[guard] 启动代理清理看门狗失败: " + ex.Message); }
+        }
+
+        public static int Run(int pid, int port, Logger log)
+        {
+            bool created;
+            using (var only = new Mutex(true, MutexName, out created))
+            {
+                if (!created) return 0;   // 已有看门狗在守
+                if (pid > 0)
+                {
+                    try { using (var p = Process.GetProcessById(pid)) p.WaitForExit(); }
+                    catch { }
+                }
+                Thread.Sleep(800);
+                int self = Process.GetCurrentProcess().Id;
+                foreach (var p in Process.GetProcessesByName("cfip-client"))
+                {
+                    if (p.Id != self) return 0;   // 已有新实例接管，别动它的代理
+                }
+                string server = "127.0.0.1:" + port;
+                bool ours = string.Equals(SystemProxy.ProxyServer().Trim(), server, StringComparison.OrdinalIgnoreCase)
+                            || SystemProxy.Current().Trim().IndexOf(server, StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!ours) return 0;
+                SystemProxy.Disable(log);
+                log.Write("[guard] 程序已退出，系统代理已清理");
+                return 0;
+            }
+        }
+    }
+
     internal static class GitProxySetup
     {
         private static readonly string[] Keys = new string[]
@@ -2904,7 +3948,6 @@ namespace CfipClient
         private readonly Label _lblInfo = new Label();
         private readonly TextBox _txtLog = new TextBox();
         private readonly DataGridView _grid = new DataGridView();
-        private readonly Button _btnRun = new Button();
         private readonly Button _btnProbe = new Button();
         private readonly CheckBox _chkProxy = new CheckBox();
         private readonly Label _lblPxSpeed = new Label();
@@ -2926,6 +3969,12 @@ namespace CfipClient
         private int _speedGen;
         private RunResult _lastResult;
         private Font _boldFont;
+        private string _markedIp = "";
+        private int _gridMenuRow = -1;
+        private string _ipLabelBase = "";
+        private string _proxyIpWarn = "";
+        private string _proxyWarnIp = "";
+        private int _proxyVerifyGen;
 
         public MainForm(Config cfg, Logger log)
         {
@@ -2978,8 +4027,6 @@ namespace CfipClient
                 Padding = new Padding(0, 8, 12, 0)
             };
 
-            _btnRun.Text = "检测并发布";
-            Ui.Fit(_btnRun, 104);
             _btnProbe.Text = "检测";
             Ui.Fit(_btnProbe, 76);
             _btnConfig.Text = "配置";
@@ -3001,13 +4048,11 @@ namespace CfipClient
             _chkProxy.Checked = _cfg.Bool("githubWebProxy", false);
             _chkProxy.Click += BtnProxyClick;
 
-            _btnRun.Click += BtnRunClick;
             _btnProbe.Click += BtnProbeClick;
             _btnConfig.Click += delegate { OpenConfig(); };
             _btnLogs.Click += delegate { Process.Start("explorer.exe", Path.GetDirectoryName(_logPath())); };
             _btnHosts.Click += delegate { OpenHostsForm(); };
 
-            bars.Controls.Add(_btnRun);
             bars.Controls.Add(_btnProbe);
             bars.Controls.Add(_btnConfig);
             bars.Controls.Add(_btnLogs);
@@ -3065,19 +4110,21 @@ namespace CfipClient
             _grid.Columns.Add("idx", "序号");
             _grid.Columns.Add("ip", "IP");
             _grid.Columns.Add("cc", "国家");
+            _grid.Columns.Add("colo", "机房");
             _grid.Columns.Add("conn", "连接 ms");
             _grid.Columns.Add("tls", "TLS ms");
             _grid.Columns.Add("ttfb", "TTFB ms");
             _grid.Columns.Add("speed", "速度 KB/s");
             _grid.Columns.Add("score", "分数");
             _grid.Columns["idx"].FillWeight = 6;
-            _grid.Columns["ip"].FillWeight = 30;
-            _grid.Columns["cc"].FillWeight = 9;
-            _grid.Columns["conn"].FillWeight = 14;
-            _grid.Columns["tls"].FillWeight = 13;
-            _grid.Columns["ttfb"].FillWeight = 14;
+            _grid.Columns["ip"].FillWeight = 28;
+            _grid.Columns["cc"].FillWeight = 8;
+            _grid.Columns["colo"].FillWeight = 8;
+            _grid.Columns["conn"].FillWeight = 13;
+            _grid.Columns["tls"].FillWeight = 12;
+            _grid.Columns["ttfb"].FillWeight = 13;
             _grid.Columns["speed"].FillWeight = 12;
-            _grid.Columns["score"].FillWeight = 10;
+            _grid.Columns["score"].FillWeight = 9;
             _grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 249, 251);
             foreach (DataGridViewColumn col in _grid.Columns)
             {
@@ -3090,13 +4137,53 @@ namespace CfipClient
             _grid.Columns["idx"].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
                         _grid.ScrollBars = ScrollBars.Vertical;
             _grid.CellDoubleClick += GridCellDoubleClick;
-            _gridTip.SetToolTip(_grid, "双击任意一行：把该 IP 写入 hosts");
+            _grid.CellPainting += GridCellPainting;
+
+            var gridMenu = new ContextMenuStrip();
+            var miHost = new ToolStripMenuItem("设为 host IP");
+            var miProxy = new ToolStripMenuItem("设为 GitHub 代理");
+            miHost.Click += delegate { SetRowAsHostIp(_gridMenuRow); };
+            miProxy.Click += delegate { SetRowAsGitHubProxy(_gridMenuRow); };
+            gridMenu.Items.Add(miHost);
+            gridMenu.Items.Add(miProxy);
+            gridMenu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e)
+            {
+                int r = _gridMenuRow;
+                if (r < 0 || r >= _grid.Rows.Count)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                var ip = _grid.Rows[r].Cells[1].Value as string;
+                if (string.IsNullOrEmpty(ip))
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                miHost.Enabled = !_busy && !HostsManager.ReadManagedIps(_cfg).Contains(ip.Trim());
+            };
+            _grid.ContextMenuStrip = gridMenu;
+            _grid.CellMouseDown += delegate(object s, DataGridViewCellMouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Right) return;
+                if (e.RowIndex < 0 || e.RowIndex >= _grid.Rows.Count)
+                {
+                    _gridMenuRow = -1;
+                    return;
+                }
+                _gridMenuRow = e.RowIndex;
+                _grid.ClearSelection();
+                _grid.Rows[e.RowIndex].Selected = true;
+                try { _grid.CurrentCell = _grid.Rows[e.RowIndex].Cells[1]; }
+                catch { }
+            };
+            _gridTip.SetToolTip(_grid, "双击任意一行：把该 IP 写入 hosts；右键：设为 hosts IP 或 GitHub 代理");
 
             Controls.Add(_grid);
             SlimScroll.Attach(_grid);
             Controls.Add(top);
             Controls.Add(bottom);
-            MarkHostsRows();
+            MarkSelectedRows();
 
             _log.Line += delegate(string s)
             {
@@ -3131,7 +4218,7 @@ namespace CfipClient
                 FitGridColumns();
                 LoadState();
                 ScheduleNext();
-                RefreshPublishButton();
+                CheckPublishConfig();
                 if (_cfg.Str("cfWizardDone", "") != "true" && _cfg.Str("probeHost", "").Trim().Length == 0)
                 {
                     using (var wiz = new WizardForm(_cfg, _log))
@@ -3143,7 +4230,7 @@ namespace CfipClient
                             Close();
                             return;
                         }
-                        RefreshPublishButton();
+                        CheckPublishConfig();
                     }
                 }
                 if (_cfg.Bool("githubWebProxy", false)) StartProxy(false);
@@ -3152,7 +4239,7 @@ namespace CfipClient
                     WindowState = FormWindowState.Minimized;
                     Hide();
                 }
-                if (_cfg.Bool("runOnStart", false)) BeginInvoke(new Action(delegate { RunCycle(true); }));
+                if (_cfg.Bool("runOnStart", false)) BeginInvoke(new Action(delegate { RunCycle(); }));
             };
         }
 
@@ -3182,8 +4269,7 @@ namespace CfipClient
             var menu = new ContextMenuStrip();
             menu.Items.Add("显示主界面", null, delegate { ShowMain(); });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("检测并发布", null, delegate { RunCycle(true); });
-            menu.Items.Add("检测", null, delegate { RunCycle(false); });
+            menu.Items.Add("检测", null, delegate { RunCycle(); });
             menu.Items.Add("打开日志目录", null, delegate { Process.Start("explorer.exe", Path.GetDirectoryName(_logPath())); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, delegate { ExitApp(); });
@@ -3318,6 +4404,7 @@ namespace CfipClient
             UpdateNextLabel();
             PumpProxyLog();
             UpdateProxyStat();
+            if (GitHubWebProxy.SelectedIp() != _markedIp) MarkSelectedRows();
             if (GitHubWebProxy.IsRunning && _cfg.Bool("githubWebProxySystemProxy", true))
             {
                 _sysProxyTick++;
@@ -3341,11 +4428,10 @@ namespace CfipClient
                     }
                 }
             }
-            if (!_busy && DateTime.Now >= _nextRun) RunCycle(true);
+            if (!_busy && DateTime.Now >= _nextRun) RunCycle();
         }
 
-        private void BtnRunClick(object sender, EventArgs e) { RunCycle(true); }
-        private void BtnProbeClick(object sender, EventArgs e) { RunCycle(false); }
+        private void BtnProbeClick(object sender, EventArgs e) { RunCycle(); }
         private void BtnStartupClick(object sender, EventArgs e)
         {
             bool want = _chkStartup.Checked;
@@ -3370,11 +4456,11 @@ namespace CfipClient
                    && _cfg.Str("repoName", "").Trim().Length > 0;
         }
 
-        private void RefreshPublishButton()
+        private void CheckPublishConfig()
         {
-            bool ok = CanPublish();
-            _btnRun.Visible = ok;
-            if (!ok) _log.Write("[config] 未配置 PAT 或发布仓库，已隐藏「检测并发布」按钮（定时只检测 IP，不同步数据）");
+            _log.Write(CanPublish()
+                ? "[publish] 仓库配置完整，每次检测后自动发布"
+                : "[config] 未配置 PAT 或发布仓库，只检测 IP，不同步数据");
         }
 
         private void OpenConfig()
@@ -3382,7 +4468,7 @@ namespace CfipClient
             using (var dlg = new SettingsForm(_cfg, _log))
             {
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
-                RefreshPublishButton();
+                CheckPublishConfig();
                 _log.Write("[config] 配置已保存: " + _cfg.Path);
                 if (dlg.ProxyChanged && _chkProxy.Checked)
                 {
@@ -3450,19 +4536,15 @@ namespace CfipClient
             UpdateProxyStat();
         }
 
-        private void RunCycle(bool publish)
+        private void RunCycle()
         {
             if (_busy) return;
-            if (publish && !CanPublish())
-            {
-                publish = false;
-                _log.Write("[config] 未配置 PAT 或发布仓库，本轮只检测 IP，不同步数据");
-            }
+            // 仓库配置完整就自动发布，不再需要单独的「检测并发布」入口
+            bool publish = CanPublish();
             _busy = true;
             _speedGen++;
             // 手动或定时触发后，下一次定时都从本次开始时间重新计算
             ScheduleNext(DateTime.Now);
-            _btnRun.Enabled = false;
             _btnProbe.Enabled = false;
             _lblState.Text = "状态: 检测中…";
             _lblState.ForeColor = Color.FromArgb(230, 126, 34);
@@ -3534,14 +4616,16 @@ namespace CfipClient
 
                 _grid.Rows.Clear();
                 int i = 1;
-                foreach (var p in rows) _grid.Rows.Add(i++, p[0], p[1], p[2], p[3], p[4], p.Length > 6 ? p[6] : "", p[5]);
+                foreach (var p in rows) _grid.Rows.Add(i++, p[0], p[1], p.Length > 7 ? p[7] : "", p[2], p[3], p[4], p.Length > 6 ? p[6] : "", p[5]);
 
-                string bestIp, bestScore, hostsIp, cand, r1, r2, pub, when, okStr, errStr;
+                string bestIp, bestScore, bestColo, hostsIp, cand, r1, r2, pub, when, okStr, errStr;
                 kv.TryGetValue("best", out bestIp);
                 kv.TryGetValue("score", out bestScore);
+                kv.TryGetValue("bestcolo", out bestColo);
                 kv.TryGetValue("hosts", out hostsIp);
-                _lblIp.Text = "上次最优: " + (!string.IsNullOrEmpty(bestIp) ? bestIp + "（分数 " + (bestScore ?? "") + "）" : "-") +
-                              "    hosts: " + (string.IsNullOrEmpty(hostsIp) ? "-" : hostsIp);
+                SetIpLabel("上次最优: " + (!string.IsNullOrEmpty(bestIp) ? bestIp + "（分数 " + (bestScore ?? "") +
+                              (string.IsNullOrEmpty(bestColo) ? "" : " · " + bestColo) + "）" : "-") +
+                              "    hosts: " + (string.IsNullOrEmpty(hostsIp) ? "-" : hostsIp));
                 kv.TryGetValue("candidates", out cand);
                 kv.TryGetValue("r1", out r1);
                 kv.TryGetValue("r2", out r2);
@@ -3555,7 +4639,7 @@ namespace CfipClient
                 _lblState.Text = "状态: 就绪（上次 " + (when ?? "") + (ok ? " 正常" : " 失败") + "）";
                 _lblState.ForeColor = ok ? Color.FromArgb(20, 130, 60) : Color.Firebrick;
                 _log.Write("=== 已载入上次运行记录（" + (when ?? "") + "）" + (ok ? "" : "：" + (errStr ?? "")) + " ===");
-                MarkHostsRows();
+                MarkSelectedRows();
                 ScrollGridTop();
             }
             catch (Exception ex) { _log.Write("[warn] 载入运行记录失败: " + ex.Message); }
@@ -3567,38 +4651,152 @@ namespace CfipClient
             catch { }
         }
 
-        private void MarkHostsRows()
+        private void MarkSelectedRows()
         {
             try
             {
                 var ips = HostsManager.ReadManagedIps(_cfg);
+                var sel = GitHubWebProxy.SelectedIp();
+                _markedIp = sel;
+                if (_proxyWarnIp.Length > 0 && !string.Equals(sel, _proxyWarnIp, StringComparison.Ordinal))
+                {
+                    _proxyWarnIp = "";
+                    _proxyIpWarn = "";
+                    RenderIpLabel();
+                }
                 var green = Color.FromArgb(20, 130, 60);
+                var blue = Color.FromArgb(24, 90, 180);
                 if (_boldFont == null) _boldFont = new Font(_grid.Font, FontStyle.Bold);
                 foreach (DataGridViewRow row in _grid.Rows)
                 {
                     var ip = row.Cells[1].Value as string;
-                    bool hit = ip != null && ip.Length > 0 && ips.Contains(ip);
-                    row.DefaultCellStyle.ForeColor = hit ? green : SystemColors.ControlText;
+                    bool inHosts = ip != null && ip.Length > 0 && ips.Contains(ip);
+                    bool isProxy = ip != null && ip.Length > 0 && ip == sel;
+                    bool hit = inHosts || isProxy;
+                    row.DefaultCellStyle.ForeColor = isProxy ? blue : (inHosts ? green : SystemColors.ControlText);
                     row.DefaultCellStyle.Font = hit ? _boldFont : null;
                     row.DefaultCellStyle.SelectionForeColor = hit ? Color.White : SystemColors.HighlightText;
+                    row.Tag = isProxy ? "github" : (inHosts ? "host" : null);
                 }
             }
             catch { }
         }
 
+        private void GridCellPainting(object sender, DataGridViewCellPaintingEventArgs e)
+        {
+            if (e.ColumnIndex != 1 || e.RowIndex < 0 || e.RowIndex >= _grid.Rows.Count) return;
+            var tag = _grid.Rows[e.RowIndex].Tag as string;
+            var ip = e.Value as string;
+            if (string.IsNullOrEmpty(tag) || string.IsNullOrEmpty(ip)) return;
+
+            e.Paint(e.CellBounds, DataGridViewPaintParts.All);
+            var g = e.Graphics;
+            var badgeFont = new Font(e.CellStyle.Font.FontFamily, Math.Max(8f, e.CellStyle.Font.Size - 2f), FontStyle.Bold);
+            try
+            {
+                int h = Math.Min(e.CellBounds.Height - 4, 20);
+                int w = TextRenderer.MeasureText(g, tag, badgeFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + 14;
+                int x = e.CellBounds.Left + 4 + TextRenderer.MeasureText(g, ip, e.CellStyle.Font).Width + 10;
+                int y = e.CellBounds.Top + (e.CellBounds.Height - h) / 2;
+                if (x + w > e.CellBounds.Right - 2) w = e.CellBounds.Right - 2 - x;
+                if (w < 10) { e.Handled = true; return; }
+
+                var color = tag == "github" ? Color.FromArgb(24, 90, 180) : Color.FromArgb(20, 130, 60);
+                using (var brush = new SolidBrush(color)) g.FillRectangle(brush, x, y, w, h);
+                TextRenderer.DrawText(g, tag, badgeFont, new Rectangle(x, y - 1, w, h), Color.White,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            }
+            finally { badgeFont.Dispose(); }
+            e.Handled = true;
+        }
+
         private void GridCellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.RowIndex >= _grid.Rows.Count) return;
+            var cell = _grid.Rows[e.RowIndex].Cells[1].Value as string;
+            if (string.IsNullOrEmpty(cell)) return;
+            SwitchHostsIp(cell.Trim());
+        }
+
+        private void SetRowAsHostIp(int rowIndex)
+        {
+            if (_busy || rowIndex < 0 || rowIndex >= _grid.Rows.Count) return;
+            var ip = _grid.Rows[rowIndex].Cells[1].Value as string;
+            if (string.IsNullOrEmpty(ip)) return;
+            SwitchHostsIp(ip.Trim());
+        }
+
+        private void SetRowAsGitHubProxy(int rowIndex)
+        {
+            if (rowIndex < 0 || rowIndex >= _grid.Rows.Count) return;
+            var ip = _grid.Rows[rowIndex].Cells[1].Value as string;
+            if (string.IsNullOrEmpty(ip)) return;
+            ip = ip.Trim();
+            if (!GitHubWebProxy.SetUpstreamIp(ip, _cfg, _log)) return;
+            MarkSelectedRows();
+            _lblState.Text = GitHubWebProxy.IsRunning
+                ? "状态: GitHub 代理已切换到 " + ip
+                : "状态: GitHub 代理 IP 已设为 " + ip + "（启动代理后生效）";
+            _lblState.ForeColor = Color.FromArgb(24, 90, 180);
+
+            int gen = ++_proxyVerifyGen;
+            _log.Write("[webproxy] 正在校验 " + ip + " 能否访问 GitHub …");
+            Task.Factory.StartNew(delegate
+            {
+                string err;
+                bool ok = GitHubWebProxy.VerifyIp(_cfg, _log, ip, out err);
+                if (IsDisposed) return;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (gen != _proxyVerifyGen) return;
+                        if (ok)
+                        {
+                            _log.Write("[webproxy] " + ip + " GitHub 校验通过");
+                            if (string.Equals(_proxyWarnIp, ip, StringComparison.Ordinal))
+                            {
+                                _proxyWarnIp = "";
+                                _proxyIpWarn = "";
+                                RenderIpLabel();
+                            }
+                            return;
+                        }
+
+                        if (!string.Equals(GitHubWebProxy.SelectedIp(), ip, StringComparison.Ordinal)) return;
+                        if (string.IsNullOrEmpty(err)) err = "未知错误";
+                        if (err.Length > 60) err = err.Substring(0, 60) + "…";
+                        _log.Write("[webproxy] " + ip + " GitHub 校验失败: " + err);
+                        GitHubWebProxy.RejectUpstreamIp(ip, _cfg, _log);
+                        _proxyWarnIp = ip;
+                        _proxyIpWarn = "GitHub 校验失败: " + err;
+                        RenderIpLabel();
+                        MarkSelectedRows();
+                    });
+                }
+                catch { }
+            });
+        }
+
+        private void SwitchHostsIp(string ip)
         {
             try
             {
-                if (_busy || e.RowIndex < 0 || e.RowIndex >= _grid.Rows.Count) return;
-                var cell = _grid.Rows[e.RowIndex].Cells[1].Value as string;
-                if (string.IsNullOrEmpty(cell)) return;
-                var ip = cell.Trim();
+                if (_busy || string.IsNullOrEmpty(ip)) return;
+                ip = ip.Trim();
+                if (ip.Length == 0) return;
 
-                if (HostsManager.ReadManagedIps(_cfg).Contains(ip)) return;
+                if (HostsManager.ReadManagedIps(_cfg).Contains(ip))
+                {
+                    _log.Write("[hosts] " + ip + " 已是 hosts IP");
+                    SetHostsLabel(ip);
+                    MarkSelectedRows();
+                    _lblState.Text = "状态: 就绪（hosts 已是 " + ip + "）";
+                    _lblState.ForeColor = Color.FromArgb(20, 130, 60);
+                    return;
+                }
 
                 _busy = true;
-                _btnRun.Enabled = false;
                 _btnProbe.Enabled = false;
                 _lblState.Text = "状态: 正在切换 hosts → " + ip;
                 _lblState.ForeColor = SystemColors.ControlText;
@@ -3614,7 +4812,6 @@ namespace CfipClient
                     BeginInvoke((MethodInvoker)delegate
                     {
                         _busy = false;
-                        _btnRun.Enabled = true;
                         _btnProbe.Enabled = true;
 
                         if (err != null || ar == null || !ar.Ok)
@@ -3629,21 +4826,35 @@ namespace CfipClient
 
                         _log.Write("[hosts] 已切换 hosts IP -> " + ip + (ar.Changed ? "（已写入）" : "（无变化）"));
                         SetHostsLabel(ip);
-                        MarkHostsRows();
+                        MarkSelectedRows();
                         _lblState.Text = "状态: 就绪（hosts 已切换为 " + ip + "）";
                         _lblState.ForeColor = Color.FromArgb(20, 130, 60);
                     });
                 });
             }
-            catch (Exception ex) { _log.Write("[hosts] 双击切换异常: " + ex.Message); }
+            catch (Exception ex) { _log.Write("[hosts] 切换异常: " + ex.Message); }
+        }
+
+        private void SetIpLabel(string text)
+        {
+            _ipLabelBase = text ?? "";
+            RenderIpLabel();
+        }
+
+        private void RenderIpLabel()
+        {
+            if (_lblIp.IsDisposed) return;
+            _lblIp.Text = _ipLabelBase + (_proxyIpWarn.Length > 0 ? "    " + _proxyIpWarn : "");
+            _lblIp.ForeColor = _proxyIpWarn.Length > 0 ? Color.Firebrick : SystemColors.ControlText;
         }
 
         private void SetHostsLabel(string ip)
         {
-            var t = _lblIp.Text;
+            var t = _ipLabelBase;
             int k = t.IndexOf("hosts:", StringComparison.Ordinal);
-            if (k < 0) { _lblIp.Text = t + "    hosts: " + ip; return; }
-            _lblIp.Text = t.Substring(0, k) + "hosts: " + ip;
+            if (k < 0) _ipLabelBase = t + "    hosts: " + ip;
+            else _ipLabelBase = t.Substring(0, k) + "hosts: " + ip;
+            RenderIpLabel();
         }
 
         private static string PubText(string st)
@@ -3663,26 +4874,26 @@ namespace CfipClient
         {
             _lastResult = r;
             _busy = false;
-            _btnRun.Enabled = true;
             _btnProbe.Enabled = true;
             _grid.Rows.Clear();
             int i = 1;
             foreach (var pr in r.Top)
             {
-                _grid.Rows.Add(i++, pr.Cand.Ip, pr.Cand.Country,
+                _grid.Rows.Add(i++, pr.Cand.Ip, pr.Cand.Country, pr.Colo,
                     pr.ConnectMs.ToString("0"), pr.TlsMs.ToString("0"), pr.TtfbMs.ToString("0"),
                     pr.SpeedKbps > 0 ? pr.SpeedKbps.ToString("0") : "",
                     pr.Score.ToString("0"));
             }
             _lblState.Text = r.Success ? "状态: 正常" : "状态: 失败 - " + r.Error;
             _lblState.ForeColor = r.Success ? Color.FromArgb(20, 130, 60) : Color.Firebrick;
-            _lblIp.Text = "当前最优: " + (r.BestIp.Length > 0 ? r.BestIp + "（TLS " + r.BestScore.ToString("0") + " ms）" : "-") +
-                          "    hosts: " + (r.HostsIp.Length > 0 ? r.HostsIp : "-");
+            SetIpLabel("当前最优: " + (r.BestIp.Length > 0 ? r.BestIp + "（TLS " + r.BestScore.ToString("0") + " ms" +
+                          (r.BestColo.Length > 0 ? " · " + r.BestColo : "") + "）" : "-") +
+                          "    hosts: " + (r.HostsIp.Length > 0 ? r.HostsIp : "-"));
             _lblInfo.Text = "候选 " + r.Candidates + " / 一轮 " + r.Round1Pass + " / 二轮 " + r.Round2Pass +
                              " / 发布 " + PubText(r.PublishState);
             UpdateNextLabel();
             SaveState(r);
-            MarkHostsRows();
+            MarkSelectedRows();
             ScrollGridTop();
 
             if (!Visible)
@@ -3708,6 +4919,7 @@ namespace CfipClient
             _lblState.Text = "状态: 测速中 0/" + total;
             _lblState.ForeColor = SystemColors.ControlText;
 
+            var outcome = new SpeedOutcome();
             Task.Factory.StartNew(delegate
             {
                 try
@@ -3723,7 +4935,7 @@ namespace CfipClient
                             {
                                 if ((_grid.Rows[k].Cells[1].Value as string) == ip)
                                 {
-                                    _grid.Rows[k].Cells[6].Value = pr.SpeedKbps > 0 ? pr.SpeedKbps.ToString("0") : "";
+                                    _grid.Rows[k].Cells[7].Value = pr.SpeedKbps > 0 ? pr.SpeedKbps.ToString("0") : "";
                                     break;
                                 }
                             }
@@ -3734,22 +4946,36 @@ namespace CfipClient
                             _lblState.Text = "状态: 测速中 " + n + "/" + total;
                             if (n % 10 == 0) { try { StateStore.Save(r); } catch { } }
                         });
-                    }).GetAwaiter().GetResult();
+                    }, outcome).GetAwaiter().GetResult();
                 }
                 catch (Exception ex) { _log.Write("[warn] 后台测速异常: " + ex.Message); }
 
-                var measuredAll = list.Where(x => x.SpeedKbps > 0).ToList();
-                var restAll = list.Where(x => x.SpeedKbps <= 0).ToList();
-                measuredAll.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
-                restAll.Sort((a, b) => a.Score.CompareTo(b.Score));
-                var sortedAll = measuredAll.Concat(restAll).ToList();
+                bool aborted = outcome.Aborted;
+                List<ProbeResult> sortedAll, sortedTop;
+                if (aborted)
+                {
+                    // 被限速：速度数据不可信，整体按延迟排序，避免把好 IP 挤下去
+                    _log.Write("[speed] 因 429 限速中止（" + outcome.Limited + " 个 429），列表按延迟排序");
+                    sortedAll = list.OrderBy(x => x.Score).ToList();
+                    Pipeline.MergeSpeeds(r.Top, list);
+                    sortedTop = r.Top.OrderBy(x => x.Score).ToList();
+                }
+                else
+                {
+                    var measuredAll = list.Where(x => x.SpeedKbps > 0).ToList();
+                    var restAll = list.Where(x => x.SpeedKbps <= 0).ToList();
+                    measuredAll.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
+                    restAll.Sort((a, b) => a.Score.CompareTo(b.Score));
+                    sortedAll = measuredAll.Concat(restAll).ToList();
 
-                Pipeline.MergeSpeeds(r.Top, list);
-                var m2 = r.Top.Where(x => x.SpeedKbps > 0).ToList();
-                var r2 = r.Top.Where(x => x.SpeedKbps <= 0).ToList();
-                m2.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
-                r2.Sort((a, b) => a.Score.CompareTo(b.Score));
-                var sortedTop = m2.Concat(r2).ToList();
+                    Pipeline.MergeSpeeds(r.Top, list);
+                    var m2 = r.Top.Where(x => x.SpeedKbps > 0).ToList();
+                    var r2 = r.Top.Where(x => x.SpeedKbps <= 0).ToList();
+                    m2.Sort((a, b) => b.SpeedKbps.CompareTo(a.SpeedKbps));
+                    r2.Sort((a, b) => a.Score.CompareTo(b.Score));
+                    sortedTop = m2.Concat(r2).ToList();
+                }
+                int measuredCount = aborted ? 0 : list.Count(x => x.SpeedKbps > 0);
 
                 if (r.WantPublish && CanPublish())
                 {
@@ -3778,22 +5004,25 @@ namespace CfipClient
                         int idx = 1;
                         foreach (var pr in sortedTop)
                         {
-                            _grid.Rows.Add(idx++, pr.Cand.Ip, pr.Cand.Country,
+                            _grid.Rows.Add(idx++, pr.Cand.Ip, pr.Cand.Country, pr.Colo,
                                 pr.ConnectMs.ToString("0"), pr.TlsMs.ToString("0"), pr.TtfbMs.ToString("0"),
                                 pr.SpeedKbps > 0 ? pr.SpeedKbps.ToString("0") : "",
                                 pr.Score.ToString("0"));
                         }
-                        MarkHostsRows();
+                        MarkSelectedRows();
                         ScrollGridTop();
                     }
                     catch { }
                     finally { _busy = false; }
 
-                    _lblState.Text = "状态: 检测完成（测速 " + measuredAll.Count + "/" + total + "，已按速度排序）";
+                    _lblState.Text = aborted
+                        ? "状态: 检测完成（测速因限速中止，按延迟排序）"
+                        : "状态: 检测完成（测速 " + measuredCount + "/" + total + "，已按速度排序）";
                     _lblState.ForeColor = Color.FromArgb(20, 130, 60);
                     try { StateStore.Save(r); } catch { }
-                    _log.Write("[speed] 后台测速完成 " + measuredAll.Count + "/" + total +
-                               (measuredAll.Count > 0 ? "，最快 " + Pipeline.SpeedText(measuredAll[0].SpeedKbps) + "/s" : ""));
+                    _log.Write("[speed] 后台测速完成 " + measuredCount + "/" + total +
+                               (aborted ? "（限速中止）" : "") +
+                               (measuredCount > 0 ? "，最快 " + Pipeline.SpeedText(list.Where(x => x.SpeedKbps > 0).Max(x => x.SpeedKbps)) + "/s" : ""));
                 });
             });
         }
@@ -3880,6 +5109,17 @@ namespace CfipClient
             ThreadPool.SetMinThreads(Math.Max(minThreads, conc + 32), Math.Max(minIo, conc + 32));
             ServicePointManager.DefaultConnectionLimit = Math.Max(ServicePointManager.DefaultConnectionLimit, conc + 16);
 
+            if (args.Any(a => string.Equals(a, "--proxy-guard", StringComparison.OrdinalIgnoreCase)))
+            {
+                int gpid = 0, gport = cfg.Int("githubProxyPort", 8080);
+                for (int i = 0; i < args.Length - 1; i++)
+                {
+                    if (string.Equals(args[i], "--proxy-guard", StringComparison.OrdinalIgnoreCase)) int.TryParse(args[i + 1], out gpid);
+                    else if (string.Equals(args[i], "--port", StringComparison.OrdinalIgnoreCase)) int.TryParse(args[i + 1], out gport);
+                }
+                return ProxyGuard.Run(gpid, gport, log);
+            }
+
             if (args.Any(a => string.Equals(a, "--deploy", StringComparison.OrdinalIgnoreCase)))
             {
                 AttachConsole(-1);
@@ -3911,6 +5151,7 @@ namespace CfipClient
                     if (wiz.ShowDialog() == DialogResult.OK)
                     {
                         // 部署完成后直接进入主界面，不要退出
+                        ProxyGuard.Start(cfg, log);
                         Application.Run(new MainForm(cfg, log));
                     }
                 }
@@ -3956,6 +5197,7 @@ namespace CfipClient
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                ProxyGuard.Start(cfg, log);
                 Application.Run(new MainForm(cfg, log));
             }
             return 0;
@@ -5307,9 +6549,10 @@ namespace CfipClient
 
             var flow = new FlowLayoutPanel();
             flow.FlowDirection = FlowDirection.LeftToRight;
-            flow.WrapContents = false;
+            flow.WrapContents = true;
             flow.AutoSize = true;
             flow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            flow.MaximumSize = new Size(Math.Max(200, ClientSize.Width - 48), 0);
             flow.Anchor = AnchorStyles.Left;
             flow.Margin = new Padding(0, 10, 0, 10);
 
@@ -5479,7 +6722,7 @@ namespace CfipClient
         {
             _cfg = cfg;
             Text = "代理设置";
-            ClientSize = new Size(660, 650);
+            ClientSize = new Size(660, 860);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -5515,7 +6758,7 @@ namespace CfipClient
             _list.Font = new Font("Consolas", 9F);
             _list.IntegralHeight = false;
             _list.Dock = DockStyle.Fill;
-            _list.Height = 380;
+            _list.Height = 500;
             _list.Margin = new Padding(0, 0, 0, 10);
             var active = GitHubWebProxy.ActiveDomains(cfg);
             foreach (var d in GitHubWebProxy.Known)
@@ -5559,10 +6802,10 @@ namespace CfipClient
             chainCell.WrapContents = false;
             chainCell.Dock = DockStyle.Fill;
             chainCell.Margin = new Padding(0, 6, 0, 8);
-            _txtChain.Width = 220;
+            _txtChain.Width = 320;
             _txtChain.Margin = new Padding(0, 4, 12, 0);
             _txtChain.Text = cfg.Str("githubChainProxy", "");
-            var lblChainHint = Hint("未命中的域名转给它，留空=直连");
+            var lblChainHint = Hint("下级代理，留空=直连");
             lblChainHint.Margin = new Padding(0, 8, 0, 0);
             chainCell.Controls.Add(_txtChain);
             chainCell.Controls.Add(lblChainHint);

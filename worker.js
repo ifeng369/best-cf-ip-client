@@ -187,6 +187,26 @@ function getCacheTtl(url) {
 }
 
 
+// 内容不可变的资源（文件名/路径里带内容哈希）：交给 CF 边缘缓存，不必每次穿到 Fastly
+const IMMUTABLE_RES = [
+    // github.githubassets.com/assets/ 下的文件名都带内容哈希
+    /^(?:https?:\/\/)?github\.githubassets\.com\/assets\//i,
+    // raw.githubusercontent.com 用 commit SHA 固定内容
+    /^(?:https?:\/\/)?raw\.githubusercontent\.com\/[^/]+\/[^/]+\/[0-9a-f]{40}\//i,
+]
+
+/**
+ * @param {string} url
+ * @returns {boolean}
+ */
+function isImmutable(url) {
+    for (let re of IMMUTABLE_RES) {
+        if (re.test(url)) return true
+    }
+    return false
+}
+
+
 // ==================== 并发请求去重 ====================
 // 同一时间多人请求同一个 GitHub URL，只发一次请求到上游。
 // 关键：Response 的 body 是一次性的，多个调用者拿同一个 Response 会抛
@@ -369,8 +389,10 @@ async function httpHandler(req, pathname, ctx) {
         body: ['GET', 'HEAD'].includes(req.method) ? null : req.body
     }
 
-    // 普通 GET 请求先查缓存；Range 请求必须回源，缓存键不区分字节区间
-    if (req.method === 'GET' && !reqHdrRaw.has('range')) {
+    // 只有会写进 Cache API 的 URL 才值得查一次缓存；githubassets 这类不可变资源
+    // 由 CF 边缘缓存兜住，查一次假 host 的 Cache API 纯属浪费 CPU
+    // Range 请求必须回源，缓存键不区分字节区间
+    if (req.method === 'GET' && !reqHdrRaw.has('range') && getCacheTtl(urlStr) > 0) {
         const cached = await cacheMatch(urlStr)
         if (cached) {
             return new Response(cached.body, {
@@ -456,6 +478,14 @@ async function proxy(urlObj, reqInit, originalUrl, originalReq, ctx, retries = 3
         reqInit.headers.set('User-Agent', DEFAULT_UA)
     }
 
+    // 不可变资源让 CF 边缘缓存子请求：冷 URL 第二次起直接在边缘命中，不再穿到 Fastly
+    // （不写 Cache API，避免为写缓存把整个 body 读进内存、抬高首字节时间）
+    if (reqInit.method === 'GET' && !reqInit.headers.has('range') && isImmutable(urlObj.href)) {
+        reqInit = Object.assign({}, reqInit, {
+            cf: { cacheEverything: true, cacheTtl: CACHE_TTL.IMMUTABLE },
+        })
+    }
+
     // 使用去重 fetch（仅 GET 请求会合并并发）
     const res = await dedupedFetch(urlObj.href, reqInit)
     const resHdrOld = res.headers
@@ -532,6 +562,15 @@ async function proxy(urlObj, reqInit, originalUrl, originalReq, ctx, retries = 3
             const redirectUrl = newUrl(_location)
             if (!redirectUrl) {
                 return new Response("invalid redirect location", { status: 502 })
+            }
+            // 同站重定向（如 /owner/repo.git → /owner/repo）必须交给浏览器跳：
+            // 在 worker 里跟随会让地址栏停在旧 URL，GitHub 前端按旧路径不断重渲染 → 无限循环
+            if (redirectUrl.host === urlObj.host) {
+                resHdrNew.set('location', PREFIX + _location)
+                resHdrNew.delete('transfer-encoding')
+                resHdrNew.delete('content-encoding')
+                resHdrNew.set('content-length', '0')
+                return new Response(null, { status, headers: resHdrNew })
             }
             const redirectInit = {
                 method: reqInit.method,
