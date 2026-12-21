@@ -199,7 +199,10 @@ namespace CfipClient
             d["githubWebProxyUpstream"] = "";
             d["githubWebProxyPinnedIp"] = "";
             d["githubSlowTtfbMs"] = "5000";
-            d["githubSlowFails"] = "2";
+            d["githubSlowFails"] = "1";
+            d["githubSlowWindowSeconds"] = "60";
+            d["githubSlowMinBytes"] = "65536";
+            d["githubSlowMinKbps"] = "150";
             foreach (var kv in d) cfg._items.Add(new KeyValuePair<string, string>(kv.Key, kv.Value));
             cfg.Save();
             return cfg;
@@ -1833,8 +1836,7 @@ namespace CfipClient
                 _ipInit = true;
                 _ipExhausted = false;
                 _ipDnsUntil = 0;
-                int dummy;
-                _ipSlowStreak.TryRemove(ip, out dummy);
+                ResetSlowState(ip);
             }
             if (cfg != null)
             {
@@ -1872,8 +1874,20 @@ namespace CfipClient
         private static long _ipDnsUntil;
         private static DateTime _ipStamp = DateTime.MinValue;
         private const int IpDnsRetryMs = 300000;
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _ipSlowStreak =
-            new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private sealed class SlowState
+        {
+            public readonly Queue<long> Times = new Queue<long>();
+        }
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SlowState> _ipSlowStates =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, SlowState>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _ipSlowLock = new object();
+
+        private static void ResetSlowState(string ip)
+        {
+            if (ip == null || ip.Length == 0) return;
+            SlowState st;
+            _ipSlowStates.TryRemove(ip, out st);
+        }
 
         private static void IpReload(bool force)
         {
@@ -1910,8 +1924,7 @@ namespace CfipClient
             lock (_ipLock)
             {
                 if (ip.Length > 0 && !string.Equals(ip, _ipCurrent, StringComparison.Ordinal)) return;
-                int dummy;
-                _ipSlowStreak.TryRemove(ip, out dummy);
+                ResetSlowState(ip);
                 _ipVerified.Remove(ip);
                 _ipVerifying.Remove(ip);
                 string pinned = _cfg != null ? _cfg.Str("githubWebProxyPinnedIp", "").Trim() : "";
@@ -1944,32 +1957,70 @@ namespace CfipClient
                            (clearPin ? "，已取消固定 IP" : ""));
         }
 
-        /// <summary>当前 IP 首字节连续过慢时自动切下一个候选，避免“能连但很慢”只能手动切换。</summary>
+        /// <summary>滑动时间窗口内累计慢响应，达到阈值立即切换候选；快请求不会清空已有慢响应证据。</summary>
+        private static void RecordSlowUpstream(string ip, string detail, Logger log)
+        {
+            if (ip == null || ip.Length == 0) return;
+            if (!string.Equals(ip, UpstreamIp(), StringComparison.Ordinal)) return;
+            int limit = _cfg != null ? Math.Max(1, _cfg.Int("githubSlowFails", 1)) : 1;
+            int windowSec = _cfg != null ? Math.Max(5, Math.Min(600, _cfg.Int("githubSlowWindowSeconds", 60))) : 60;
+            long now = DateTime.UtcNow.Ticks;
+            long cutoff = now - TimeSpan.FromSeconds(windowSec).Ticks;
+            int count = 0;
+            bool trigger = false;
+            lock (_ipSlowLock)
+            {
+                SlowState st;
+                if (!_ipSlowStates.TryGetValue(ip, out st))
+                {
+                    st = new SlowState();
+                    _ipSlowStates[ip] = st;
+                }
+                st.Times.Enqueue(now);
+                while (st.Times.Count > 0 && st.Times.Peek() < cutoff) st.Times.Dequeue();
+                count = st.Times.Count;
+                if (count >= limit)
+                {
+                    st.Times.Clear();
+                    trigger = true;
+                }
+            }
+            if (trigger)
+            {
+                if (log != null)
+                    log.Write("[webproxy] IP " + ip + " 在 " + windowSec + " 秒内 " + count +
+                              " 次响应异常（" + detail + "），自动切换下一个");
+                IpFail(ip, "响应慢");
+            }
+            else if (log != null)
+            {
+                log.Write("[webproxy] IP " + ip + " 响应慢（" + detail + "，" + count + "/" + limit + "）");
+            }
+        }
+
+        /// <summary>当前 IP 首字节过慢时记录慢响应。</summary>
         private static void NoteUpstreamTtfb(string ip, int status, long ttfbMs, Logger log)
         {
             if (ip == null || ip.Length == 0) return;
             if (status == 0 || status == 101 || status == 403 || status == 429 || status == 502 || status == 503) return;
+            if (!string.Equals(ip, UpstreamIp(), StringComparison.Ordinal)) return;
             int limitMs = _cfg != null ? Math.Max(1500, _cfg.Int("githubSlowTtfbMs", 5000)) : 5000;
-            int dummy;
-            if (ttfbMs < limitMs)
-            {
-                _ipSlowStreak.TryRemove(ip, out dummy);
-                return;
-            }
-            int n = _ipSlowStreak.AddOrUpdate(ip, 1, delegate(string k, int v) { return v + 1; });
-            int limit = _cfg != null ? Math.Max(1, _cfg.Int("githubSlowFails", 2)) : 2;
-            if (n >= limit)
-            {
-                _ipSlowStreak.TryRemove(ip, out dummy);
-                if (log != null)
-                    log.Write("[webproxy] IP " + ip + " 连续 " + n + " 次首字节超过 " + limitMs +
-                              "ms（本次 " + ttfbMs + "ms），自动切换下一个");
-                IpFail(ip, "连续响应慢");
-            }
-            else if (log != null)
-            {
-                log.Write("[webproxy] IP " + ip + " 响应慢（TTFB " + ttfbMs + "ms，" + n + "/" + limit + "）");
-            }
+            if (ttfbMs < limitMs) return;
+            RecordSlowUpstream(ip, "TTFB " + ttfbMs + "ms", log);
+        }
+
+        /// <summary>响应正文吞吐过慢同样判为慢响应，覆盖“首字节快但正文卡”的情况。</summary>
+        private static void NoteUpstreamBody(string ip, int status, long bodyMs, long bytes, Logger log)
+        {
+            if (ip == null || ip.Length == 0) return;
+            if (status == 0 || status == 101 || status == 403 || status == 429 || status == 502 || status == 503) return;
+            if (!string.Equals(ip, UpstreamIp(), StringComparison.Ordinal)) return;
+            int minBytes = _cfg != null ? Math.Max(8192, _cfg.Int("githubSlowMinBytes", 65536)) : 65536;
+            if (bytes < minBytes || bodyMs <= 0) return;
+            int minKbps = _cfg != null ? Math.Max(10, _cfg.Int("githubSlowMinKbps", 150)) : 150;
+            double kbps = bytes / 1024.0 / (bodyMs / 1000.0);
+            if (kbps < minKbps)
+                RecordSlowUpstream(ip, "正文 " + kbps.ToString("0") + "KB/s", log);
         }
 
         /// <summary>整个列表都失败过：过了冷却期，下一次连接重新从第一个候选开始试。</summary>
@@ -3154,8 +3205,13 @@ namespace CfipClient
                         bool wantBody = code >= 500 || code == 429;
                         var snip = new StringBuilder();
                         ns.ReadTimeout = 120000;
+                        long bytesBefore = logBytes;
+                        var bodySw = System.Diagnostics.Stopwatch.StartNew();
                         reuse = CopyBody(ns, ssl, resHeadText, ref logBytes, snip, wantBody,
                             method.Equals("HEAD", StringComparison.OrdinalIgnoreCase));
+                        bodySw.Stop();
+                        if (conn.Ip.Length > 0)
+                            NoteUpstreamBody(conn.Ip, code, bodySw.ElapsedMilliseconds, logBytes - bytesBefore, _log);
                         if (wantBody && snip.Length > 0 && _log != null)
                             _log.Write("[webproxy] " + logStatus + " 响应体: " + snip.ToString().Trim() + "  target=" + target);
                     }
@@ -3438,8 +3494,13 @@ namespace CfipClient
                                 ssl.Flush();
 
                                 ns.ReadTimeout = 120000;
+                                long bytesBefore = logBytes;
+                                var bodySw = System.Diagnostics.Stopwatch.StartNew();
                                 reuse = CopyBody(ns, ssl, resHeadText, ref logBytes, null, false,
                                     method.Equals("HEAD", StringComparison.OrdinalIgnoreCase));
+                                bodySw.Stop();
+                                if (conn.Ip.Length > 0)
+                                    NoteUpstreamBody(conn.Ip, code, bodySw.ElapsedMilliseconds, logBytes - bytesBefore, _log);
                             }
                         }
                         catch

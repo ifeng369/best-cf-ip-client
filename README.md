@@ -146,7 +146,9 @@ GET    /accounts/<aid>/workers/domains?per_page=100&page=N   （收集该域名�
 | `githubChainBreakerSeconds` | 300 | 熔断冷却秒数，期间该域名直连链式代理 |
 | `githubWebProxyUpstream` | https://gh.ifeng369.top | Worker 上游（自动用 state.ini 里的测速结果直连 IP，请求失败即按列表切换，全失败才回落 DNS） |
 | `githubWebProxyPinnedIp` | 空 | 固定 GitHub 代理优选 IP；右键「设为 GitHub 代理」时写入并保存，校验失败或不可用时自动取消并切回候选列表 |
-| `githubSlowTtfbMs` / `githubSlowFails` | 5000 / 2 | 当前 IP 连续 N 次首字节超过该毫秒数，自动判定为慢并切换下一个候选 |
+| `githubSlowTtfbMs` / `githubSlowFails` | 5000 / 1 | 当前 IP 在滑动窗口内出现 N 次首字节超过该毫秒数，自动判定为慢并切换下一个候选 |
+| `githubSlowWindowSeconds` | 60 | 慢响应滑动时间窗口；快请求不会清空窗口内已有的慢响应记录 |
+| `githubSlowMinBytes` / `githubSlowMinKbps` | 65536 / 150 | 响应正文达到该字节数且吞吐低于该 KB/s 时同样判为慢响应 |
 | `logKeepDays` | 14 | 日志保留天数 |
 
 ## 说明
