@@ -2,18 +2,14 @@
 *.exe
 *.pdb
 
-# 本机配置与运行状态（含 DPAPI 加密的 GitHub Token，不入库）
+# 本机配置与运行状态，不入库
 config.ini
 state.ini
-gh-pool-cache.ini
-gh-extra-cache.ini
 logs/
+.build-backup/
+*.log
+config_bak*.ini
 
 # 图标生成的中间文件
 icon*.png
 icon-*.html
-gh-proxy-ca.pfx
-git-proxy-undo.ini
-deploy.log
-deploy-out.txt
-config_bak*.ini
