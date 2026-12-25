@@ -136,24 +136,35 @@ var healthBind = Environment.GetEnvironmentVariable("CFIP_HEALTH_BIND");
 var healthPortFile = Environment.GetEnvironmentVariable("CFIP_HEALTH_PORT_FILE");
 if (!string.IsNullOrWhiteSpace(healthBind))
 {
-    _ = Task.Run(async () =>
+    // 同一个 Kestrel 同时监听健康端口，避免 TcpListener 与 Kestrel 重复绑定同一端口
+    try
     {
-        try
+        var b = IPEndPoint.Parse(healthBind);
+        var l = new System.Net.Sockets.TcpListener(b);
+        l.Start();
+        var port = ((IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        var healthUrl = $"http://127.0.0.1:{port}";
+        if (listenSocket.Length > 0)
         {
-            var b = IPEndPoint.Parse(healthBind);
-            var l = new System.Net.Sockets.TcpListener(b);
-            l.Start();
-            var port = ((IPEndPoint)l.LocalEndpoint).Port;
-            if (!string.IsNullOrWhiteSpace(healthPortFile)) File.WriteAllText(healthPortFile, port.ToString());
-            // Kestrel 自己监听健康端口，避免同进程起第二个 WebApplication
-            var a = WebApplication.CreateBuilder();
-            a.WebHost.UseUrls($"http://127.0.0.1:{port}");
-            var mini = a.Build();
-            mini.MapGet("/api/health", () => Results.Json(new { ok = true, service = "cfip-server", version = AppInfo.Version }));
-            await mini.RunAsync();
+            builder.WebHost.ConfigureKestrel(k =>
+            {
+                k.ListenUnixSocket(listenSocket);
+                k.Listen(IPAddress.Loopback, port);
+            });
         }
-        catch (Exception ex) { logSvc.Write("[health] " + ex.Message, "W"); }
-    });
+        else
+        {
+            var existing = Environment.GetEnvironmentVariable("CFIP_BIND") ?? "http://127.0.0.1:7989";
+            builder.WebHost.UseUrls(existing, healthUrl);
+        }
+        app.Lifetime.ApplicationStarted.Register(() =>
+        {
+            try { if (!string.IsNullOrWhiteSpace(healthPortFile)) File.WriteAllText(healthPortFile, port.ToString()); }
+            catch (Exception ex) { logSvc.Write("[health] " + ex.Message, "W"); }
+        });
+    }
+    catch (Exception ex) { logSvc.Write("[health] " + ex.Message, "W"); }
 }
 
 service.Log.Write($"服务启动 {AppInfo.Version}  {(listenSocket.Length > 0 ? "unix:" + listenSocket : app.Urls.FirstOrDefault())}  data={AppInfo.DataDir} ui={uiDir} prefix={prefix}");
