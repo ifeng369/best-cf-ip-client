@@ -12,11 +12,6 @@ const items: Array<{ key: PageKey; label: string; icon: any }> = [
 
 <template>
   <aside class="sidebar">
-    <div class="brand">
-      <div class="brand-logo">CF</div>
-      <span class="brand-main">CF 优选 IP</span>
-    </div>
-
     <nav class="nav">
       <button
         v-for="item in items"
@@ -51,41 +46,11 @@ const items: Array<{ key: PageKey; label: string; icon: any }> = [
   border-right: 1px solid #eef0f4;
 }
 
-.brand {
-  height: 84px;
-  display: flex;
-  align-items: center;
-  padding: 0 18px;
-  user-select: none;
-}
-
-.brand-logo {
-  width: 32px;
-  height: 32px;
-  margin-right: 8px;
-  border-radius: 8px;
-  flex: none;
-  display: grid;
-  place-items: center;
-  background: linear-gradient(135deg, #2f54eb 0%, #4169ff 100%);
-  color: #fff;
-  font-size: 13px;
-  font-weight: 800;
-}
-
-.brand-main {
-  font-size: 20px;
-  font-weight: 800;
-  letter-spacing: -0.5px;
-  color: var(--brand);
-  white-space: nowrap;
-}
-
 .nav {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 4px 12px;
+  padding: 16px 12px 4px;
 }
 
 .nav-item {

@@ -118,6 +118,7 @@ const data = computed<IpRow[]>(() => s.value?.rows ?? []);
 
       <t-table
         v-else
+        class="ip-table"
         row-key="addr"
         :data="data"
         :columns="columns"
@@ -297,5 +298,23 @@ const data = computed<IpRow[]>(() => s.value?.rows ?? []);
   margin-top: 6px;
   font-size: 12px;
   color: var(--text-3);
+}
+
+.ip-table :deep(.t-table) {
+  font-size: 12px;
+}
+
+.ip-table :deep(.t-table th),
+.ip-table :deep(.t-table td) {
+  font-size: 12px;
+  padding: 8px 12px;
+}
+
+.ip-table :deep(.t-table th .t-table__cell) {
+  font-size: 12px;
+}
+
+.ip-table :deep(.t-button) {
+  font-size: 12px;
 }
 </style>
