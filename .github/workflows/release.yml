@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Build frontend
+        working-directory: web
+        run: npm run build
+
+      - name: Build NAS FPK
+        env:
+          CFIP_VERSION: ${{ github.ref_name }}
+          CFIP_ARCH: amd64
+        run: bash nas/build-fpk.sh
+
+      - name: Upload NAS release file
+        uses: actions/upload-artifact@v6
+        with:
+          name: nas-release
+          path: |
+            nas/build/*.fpk
+          if-no-files-found: error
+
+  publish:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Download NAS release files
+        uses: actions/download-artifact@v7
+        with:
+          name: nas-release
+          path: release
+        # artifact 保留 nas/build 目录结构，下面统一展开查找
+      - name: Normalize release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find release -name '*.fpk' -exec cp {} out/ \;
+          ls -lh out/*.fpk
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          VERSION="${TAG#v}"
+          ASSET="CfipClient-nas-${VERSION}-amd64.fpk"
+          FPK="out/${ASSET}"
+          test -f "$FPK" || { echo "missing $FPK"; find out -type f; exit 1; }
+
+          SHA="$(sha256sum "out/${ASSET}" | awk '{print $1}')"
+          SIZE="$(stat -c%s "out/${ASSET}")"
+          NOTES="$(git log -1 --pretty=%B 2>/dev/null || true)"
+          if [ -z "${NOTES//[[:space:]]/}" ]; then NOTES="CfipClient $TAG"; fi
+          printf '%s\n' "$NOTES" > out/release-notes.md
+          python3 - "$ASSET" "$VERSION" "$TAG" "$SIZE" "$SHA" "$NOTES" "out/latest.json" <<'PY'
+          import json, sys
+          name, version, tag, size, sha, notes, path = sys.argv[1:8]
+          repo = "ifeng369/best-cf-ip-client"
+          data = {
+              "version": version,
+              "tag": tag,
+              "notes": notes,
+              "assets": [{
+                  "name": name,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "size": int(size),
+                  "sha256": sha,
+              }],
+          }
+          json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          PY
+
+          (cd out && sha256sum "${ASSET}" latest.json > SHA256SUMS.txt)
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "out/${ASSET}" out/latest.json out/SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "out/${ASSET}" out/latest.json out/SHA256SUMS.txt --repo "${{ github.repository }}" --verify-tag --title "CfipClient $TAG" --notes-file out/release-notes.md
+          fi

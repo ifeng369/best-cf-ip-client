@@ -1,0 +1,21 @@
+{
+  "name": "cfip-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "tdesign-icons-vue-next": "^0.4.2",
+    "tdesign-vue-next": "^1.21.0",
+    "vue": "^3.5.47"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1"
+  }
+}

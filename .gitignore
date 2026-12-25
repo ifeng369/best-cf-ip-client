@@ -1,8 +1,9 @@
 # 构建产物
 *.exe
 *.pdb
+*.fpk
 
-# 本机配置与运行状态，不入库
+# 运行配置与状态（不入库）
 config.ini
 state.ini
 logs/
@@ -13,3 +14,16 @@ config_bak*.ini
 # 图标生成的中间文件
 icon*.png
 icon-*.html
+
+# .NET
+server/bin/
+server/obj/
+server/publish/
+
+# Web
+web/node_modules/
+web/dist/
+web/.vite/
+
+# FPK 构建目录
+nas/build/

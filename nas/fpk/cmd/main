@@ -1,0 +1,115 @@
+#!/bin/sh
+set -eu
+
+APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)}"
+VAR_DIR="${TRIM_PKGVAR:-${APP_DIR}/var}"
+SOCKET="${APP_DIR}/app.sock"
+PIDFILE="${VAR_DIR}/cfip.pid"
+HEALTH_PORT_FILE="${VAR_DIR}/health.port"
+HEALTH_BIND="127.0.0.1:0"
+
+mkdir -p "${VAR_DIR}" "${VAR_DIR}/logs" "${VAR_DIR}/cache" "${VAR_DIR}/tmp"
+
+running() {
+  [ -f "${PIDFILE}" ] || return 1
+  PID="$(cat "${PIDFILE}" 2>/dev/null || true)"
+  [ -n "${PID}" ] || return 1
+  kill -0 "${PID}" 2>/dev/null
+}
+
+healthy() {
+  [ -s "${HEALTH_PORT_FILE}" ] || return 1
+  HEALTH_PORT="$(cat "${HEALTH_PORT_FILE}" 2>/dev/null || true)"
+  [ -n "${HEALTH_PORT}" ] || return 1
+  curl -fsS --max-time 2 "http://127.0.0.1:${HEALTH_PORT}/api/health" >/dev/null 2>&1
+}
+
+cleanup_stale() {
+  pkill -f "${APP_DIR}/bin/cfip-server" 2>/dev/null || true
+  pkill -f "cfip-server" 2>/dev/null || true
+  i=0
+  while [ "${i}" -lt 20 ]; do
+    if ! pgrep -f "cfip-server" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+  pkill -9 -f "${APP_DIR}/bin/cfip-server" 2>/dev/null || true
+  pkill -9 -f "cfip-server" 2>/dev/null || true
+  rm -f "${HEALTH_PORT_FILE}"
+}
+
+start() {
+  if running; then
+    return 0
+  fi
+  if healthy; then
+    return 0
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"${VAR_DIR}/start.lock"
+    if ! flock -w 20 9; then
+      echo "CfipClient start lock timeout" >&2
+      return 1
+    fi
+  fi
+  if running || healthy; then
+    return 0
+  fi
+  cleanup_stale
+  rm -f "${SOCKET}" "${PIDFILE}" "${HEALTH_PORT_FILE}"
+  CFIP_DATA_DIR="${VAR_DIR}" \
+  CFIP_UI_DIR="${APP_DIR}/ui" \
+  CFIP_SOCKET="${SOCKET}" \
+  CFIP_GATEWAY_PREFIX="/app/cfipclient" \
+  CFIP_HEALTH_BIND="${HEALTH_BIND}" \
+  CFIP_HEALTH_PORT_FILE="${HEALTH_PORT_FILE}" \
+  "${APP_DIR}/bin/cfip-server" >>"${VAR_DIR}/server.log" 2>&1 9>&- &
+  echo $! >"${PIDFILE}"
+  i=0
+  while [ "${i}" -lt 50 ]; do
+    if [ -s "${HEALTH_PORT_FILE}" ]; then
+      HEALTH_PORT="$(cat "${HEALTH_PORT_FILE}" 2>/dev/null || true)"
+      if [ -n "${HEALTH_PORT}" ] && curl -fsS "http://127.0.0.1:${HEALTH_PORT}/api/health" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+  echo "CfipClient health check failed" >&2
+  return 1
+}
+
+stop() {
+  if ! running; then
+    rm -f "${SOCKET}" "${PIDFILE}" "${HEALTH_PORT_FILE}"
+    return 0
+  fi
+  PID="$(cat "${PIDFILE}")"
+  kill -TERM "${PID}" 2>/dev/null || true
+  i=0
+  while [ "${i}" -lt 50 ] && kill -0 "${PID}" 2>/dev/null; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if kill -0 "${PID}" 2>/dev/null; then
+    kill -KILL "${PID}" 2>/dev/null || true
+  fi
+  rm -f "${SOCKET}" "${PIDFILE}" "${HEALTH_PORT_FILE}"
+}
+
+status() {
+  if running; then
+    return 0
+  fi
+  return 3
+}
+
+case "${1:-start}" in
+  start) start ;;
+  stop) stop ;;
+  status) status ;;
+  *) echo "usage: $0 {start|stop|status}" >&2; exit 2 ;;
+esac

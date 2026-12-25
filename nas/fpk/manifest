@@ -1,0 +1,15 @@
+appname=cfipclient
+version=1.0.0
+display_name=CF 优选 IP
+desc=Cloudflare 优选 IP 定时探测并发布到 GitHub
+source=thirdparty
+platform=x86
+maintainer=ifeng369
+maintainer_url=https://github.com/ifeng369/best-cf-ip-client
+os_min_version=1.2.0401
+desktop_uidir=ui
+desktop_applaunchname=cfipclient.main
+service_port=7989
+checkport=false
+ctl_stop=true
+micro_app=true

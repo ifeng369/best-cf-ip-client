@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "cfipclient.main": {
+      "title": "CF 优选 IP",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/cfipclient",
+      "gatewaySocket": "app.sock",
+      "url": "/app/cfipclient/",
+      "allUsers": false
+    }
+  }
+}

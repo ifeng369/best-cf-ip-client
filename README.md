@@ -1,75 +1,80 @@
-# best-cf-ip client
+# best-cf-ip-client（飞牛 fnOS 版）
 
-Windows 桌面客户端（.NET Framework 4.x / WinForms / 单 exe）：每小时优选 Cloudflare IP，生成 `best-cf-ip.txt` 推送到 `ifeng369/best-cf-ip`，把最优 IP 写进 hosts 的 Cloudflare 块。
+飞牛 NAS 上的 Cloudflare 优选 IP 客户端：每小时从上游源拉取候选 IP，完成延迟与测速筛选后上传到 GitHub 仓库 `best-cf-ip`。
 
-## 运行
+- 后端：ASP.NET Core（.NET 10，`server/`），纯 Linux 无头服务，无 Windows 依赖
+- 前端：Vue 3 + TDesign（`web/`），构建产物由后端静态托管
+- 打包：原生 fnOS FPK（`nas/fpk/` + `nas/build-fpk.sh`），支持应用内检查更新 / 下载 / 安装
+
+## 目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `server/` | .NET 10 服务：探测管线、GitHub 发布、自更新、RPC/SSE、静态 UI |
+| `web/` | Vue 3 + TDesign 前端，`src/views/IpsView.vue` 列表、`SettingsView.vue` 设置、`AboutView.vue` 关于/更新 |
+| `nas/fpk/` | 飞牛 FPK 模板：`manifest`、`cmd/main` 启动脚本、`app/ui/config` 网关入口、图标 |
+| `nas/build-fpk.sh` | 构建脚本：前端构建 + 服务端发布 + 组装 FPK（Linux / CI 运行） |
+| `nas/update_fpk.sh` | 应用内更新脚本：备份数据 → 卸载旧包 → 安装新 fpk → 启动并等待健康检查 |
+| `.github/workflows/release.yml` | 推送 `v*` 标签自动构建 FPK、生成 `latest.json`、创建 GitHub Release |
+| `latest.json` | 更新清单格式模板 |
+
+## 本地运行 / 调试
 
 ```powershell
-.\build.ps1
+dotnet run --project server                # 服务模式，默认 http://127.0.0.1:7989
+dotnet run --project server -- selftest    # 格式解析/版本比较自检（不联网）
+dotnet run --project server -- --dry-run   # 跑一轮探测，不发布
+dotnet run --project server -- --once      # 跑一轮探测并发布到 GitHub
 
-.\cfip-client.exe              # 主程序（常驻托盘）
-.\cfip-client.exe --once       # 跑一轮：检测 + 发布 + hosts
-.\cfip-client.exe --dry-run    # 只检测，不发布、不改 hosts
-.\cfip-client.exe --no-hosts   # 不写 hosts
+cd web; npm install; npm run dev           # 前端开发（:5173，直连后端）
 ```
 
-程序需要管理员权限（写 hosts），exe 内嵌 `requireAdministrator` 清单，登录自启会弹一次 UAC。
+环境变量：
 
-## 界面
-
-底部按钮：`检测 | 配置 | 打开日志 | Hosts | ☐开机启动`
-
-- `IP 列表`：双击一行把它写入 hosts；右键可选「设为 host IP」
-- `检测`：配好 PAT 和发布仓库后，每轮检测完成会自动发布到 GitHub；未配置则只检测 IP，不同步数据
-- `配置`：界面化改配置（仓库、PAT、数据源、探测域名、测速路径、并发、定时、hosts 开关）
-
-## 文件
-
-| 文件 | 说明 |
+| 变量 | 说明 |
 | --- | --- |
-| `cfip-client.cs` | 全部源码（CF 优选、发布、hosts、配置界面、日志、托盘） |
-| `build.ps1` | 调用系统自带 csc 编译 |
-| `config.sample.ini` | 配置样例（`config.ini` 含 DPAPI 加密 token，不入库） |
-| `state.ini` | 上次运行结果（启动后直接回显，不重跑） |
-| `logs/` | 运行日志，保留 14 天 |
+| `CFIP_DATA_DIR` | 数据目录（默认 `TRIM_PKGVAR` → `/var/lib/cfip-client`） |
+| `CFIP_UI_DIR` | 前端静态目录（默认 `<程序目录>/ui`） |
+| `CFIP_BIND` | TCP 监听地址（默认 `http://127.0.0.1:7989`） |
+| `CFIP_SOCKET` | Unix socket 监听（飞牛网关使用，设置后覆盖 `CFIP_BIND`） |
+| `CFIP_GATEWAY_PREFIX` | 网关路径前缀（飞牛为 `/app/cfipclient`） |
+| `CFIP_HEALTH_BIND` / `CFIP_HEALTH_PORT_FILE` | 独立健康检查监听与端口文件（供 `cmd/main` 探测） |
+| `CFIP_RUN_ON_START=1` | 启动后立即触发一轮检测 |
+| `CFIP_UPDATE_SCRIPT` | 覆盖自更新脚本路径（默认 `<程序目录>/update_fpk.sh`） |
 
-## Cloudflare IP 优选
+## 构建 FPK
 
-- 抓取数据源列表，取第一个可用的候选列表
-- 两轮探测：第一轮 TCP 握手 → TLS 握手（严格校验证书）→ `GET /cdn-cgi/trace`；第二轮多次采样复核
-- 生成 `best-cf-ip.txt` 并提交到仓库（第二轮复测通过、按速度排序的 IP）；格式 `104.17.156.65:443#US-112409-0001 🇺🇸 SJC 1.2M`，倒数第二段是机房码（来自 `cdn-cgi/trace` 的 `colo=`），末段是下载速度（`1.2M` = MB/s，不足 1M 写 `850K`），没测到速度就不写；内容不变时跳过提交
-- 把最优 IP 写进 hosts 的 `# >>> best-cf-ip client managed` 块，写前备份、改后刷新 DNS，IP 抖动时沿用仍可用且分数接近的旧 IP
-- 列表新增「机房」列；排序时与当前最优 IP 同机房的候选享受 8% 的分数容差，减少机房之间的来回切换
-- 每轮结束按原因统计失败分布写进日志；测速连续 N 个 429 判定被限速，直接中止本轮并改为按延迟排序
+在 Linux（或 CI）执行：
 
-定时完全由程序内的计时器负责（不用计划任务）。启动不自动跑，之后每 `intervalMinutes` 分钟一轮；手动点按钮会重算下次时间。关窗口收进托盘；托盘菜单可显示界面、立即检测、打开日志目录、退出。
+```bash
+bash nas/build-fpk.sh                     # 默认版本 1.0.0，amd64
+CFIP_VERSION=v1.0.0 CFIP_ARCH=amd64 bash nas/build-fpk.sh
+```
 
-## 配置要点（config.ini）
+输出 `nas/build/cfipclient/*.fpk`，资产命名约定：`CfipClient-nas-{version}-amd64.fpk`。
 
-| 键 | 默认 | 说明 |
-| --- | --- | --- |
-| `sourceUrls` | jsDelivr 列表源 | CF IP 列表源，`|` 分隔依次回退 |
-| `probeHost` / `probePath` | speed.cloudflare.com / /cdn-cgi/trace | 探测目标 |
-| `concurrency` / `round2Concurrency` | 16 / 8 | 两轮探测并发 |
-| `minPass` | 15 | 最少通过数 |
-| `probeSamples` | 3 | 第二轮每个 IP 采样次数 |
-| `adaptiveConcurrency` | true | 并发自适应 |
-| `speedTestEnabled` / `speedTestPath` | true / /__down?bytes=1048576 | 吞吐测速开关与下载样本路径 |
-| `speedCapBytes` / `speedTop` / `speedConcurrency` | 524288 / 60 / 4 | 每个 IP 最多下载字节、测速 IP 个数、测速并发 |
-| `speedBitsLimit` / `speedTimeLimitMs` | 4194304 / 6000 | 每个 IP 最多下载比特与耗时 |
-| `speedLimitAbort` | 3 | 连续 N 个 429 中止本轮测速 |
-| `speedTestAsync` | true | 测速在界面后台执行 |
-| `intervalMinutes` | 60 | 定时检测间隔 |
-| `runOnStart` | false | 启动是否立刻跑一轮 |
-| `repoOwner` / `repoName` | ifeng369 / best-cf-ip | 发布目标仓库（文件固定 `best-cf-ip.txt`，见上） |
-| `repoBranch` / `commitMessage` | main / chore: update best-cf-ip.txt [skip ci] | 发布分支与提交信息 |
-| `tokenDpapi` | — | GitHub PAT，程序内 DPAPI 加密保存，请勿手填明文 |
-| `hostsEnabled` | true | 是否写 Cloudflare hosts 块 |
-| `hostsDomains` | 空 | 写入 Cloudflare 块的域名列表 |
-| `logKeepDays` | 14 | 日志保留天数 |
+## 配置要点
 
-## 说明
+配置保存在数据目录的 `config.json`（界面「系统设置」可改），Token 保存在 `token.dat`（权限 0600，仅 root 可读，不显示原值）。
 
-- 编译用系统自带 `csc.exe`（`C:\Windows\Microsoft.NET\Framework64\v4.0.30319`），零第三方依赖
-- 源码为 C# 5 语法（csc 4.8 默认），不能用 `out var`、不能在 catch 中 await
-- 推送更新：`git -c http.version=HTTP/1.1 -c http.sslBackend=schannel push`（默认 OpenSSL 后端在本机会握手失败）
+- 数据源：`sourceUrls` 每行一个上游列表源，依次回退
+- 探测：两轮 TCP → TLS → `GET /cdn-cgi/trace`，第二轮多次采样复核，同机房 8% 容差，最少通过数 `minPass` 不足则作废本轮
+- 测速：下载样本测速，按速度排序；连续 `speedLimitAbort` 个 429 中止测速改为按延迟排序
+- 发布：GitHub Contents API 更新仓库内 `best-cf-ip.txt`，内容不变时跳过提交
+- 定时：`intervalMinutes`（默认 60），`runOnStart` 启动即检测，状态与日志写入数据目录 `logs/`
+- 下载加速：`downloadMode` 为 `prefix`（前缀镜像，默认 `https://gh.ifeng369.top/`）或 `proxy`（HTTP 代理），用于更新检查与更新包下载
+
+## 更新机制
+
+- 应用内「检查更新」读取 `releases/latest/download/latest.json`，按约定资产名 `CfipClient-nas-{version}-amd64.fpk` 下载
+- 下载完成校验 SHA256 后，调用 `update_fpk.sh` 在该 fpk 上执行：`appcenter-cli stop/uninstall` → 清残留进程 → 恢复数据目录 → `install-fpk` → 启动并轮询健康检查
+- 更新日志写入 `${DATA}/logs/update.log`（界面「更新日志」可看）
+
+## 发布
+
+推 `v*` 标签触发 `.github/workflows/release.yml`：构建 FPK → 上传 `nas-release` → 生成 `latest.json`、`SHA256SUMS.txt` → 创建 Release 并附上 `release-notes.md`。
+
+```bash
+git tag -a v1.0.0 -m "CfipClient v1.0.0"
+git push origin main --follow-tags
+```
