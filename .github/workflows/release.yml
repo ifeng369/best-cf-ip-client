@@ -46,7 +46,7 @@ jobs:
         with:
           name: nas-release
           path: |
-            nas/build/*.fpk
+            **/*.fpk
           if-no-files-found: error
 
   publish:
