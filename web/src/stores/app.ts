@@ -61,6 +61,7 @@ export async function initApp() {
     applySnapshot(snap);
     if (info.tokenConfigured) state.tokenConfigured = true;
     void loadConfig();
+    window.setInterval(() => { void refreshState(); }, 1500);
     if (state.config?.autoCheckAppUpdate !== false) {
       void checkAppUpdate(false);
     }
@@ -71,9 +72,9 @@ export async function initApp() {
 }
 
 function applySnapshot(snap: any) {
-  state.stateData = snap.state;
-  state.progress = snap.progress;
-  state.nextRunAt = snap.nextRunAt;
+  if (snap.state) state.stateData = snap.state;
+  if (snap.progress) state.progress = snap.progress;
+  if (snap.nextRunAt) state.nextRunAt = snap.nextRunAt;
   if (snap.appUpdate) state.appUpdate = snap.appUpdate;
 }
 
@@ -185,9 +186,16 @@ export async function downloadAppUpdate() {
   if (state.appUpdateProgress?.phase === 'downloading') return;
   state.appUpdatePath = '';
   state.appUpdateProgress = { version: release.version, phase: 'downloading', received: 0, total: asset.size, percent: 0 };
+  const poll = window.setInterval(async () => {
+    try {
+      const p = await api.appUpdateDownloadProgress();
+      if (p && p.phase === 'downloading') state.appUpdateProgress = p;
+    } catch { /* ignore */ }
+  }, 500);
   try {
     const result = await api.downloadAppUpdate(asset, release.version);
     state.appUpdatePath = result.path;
+    state.appUpdateProgress = { version: release.version, phase: 'done', received: asset.size, total: asset.size, percent: 100 };
     MessagePlugin.success('更新包已下载完成');
   } catch (error) {
     state.appUpdateProgress = {
@@ -199,6 +207,8 @@ export async function downloadAppUpdate() {
       error: errorMessage(error)
     };
     MessagePlugin.error({ content: `更新下载失败：${errorMessage(error)}`, duration: 6000 });
+  } finally {
+    window.clearInterval(poll);
   }
 }
 

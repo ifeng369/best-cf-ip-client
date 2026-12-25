@@ -68,5 +68,6 @@ export const api = {
       version
     }),
   installAppUpdate: (path: string) => rpc<{ ok: boolean; restarting: boolean; logPath: string }>('app.update.install', { path }),
-  appUpdateLog: () => rpc<{ path: string; content: string }>('app.update.log')
+  appUpdateLog: () => rpc<{ path: string; content: string }>('app.update.log'),
+  appUpdateDownloadProgress: () => rpc<UpdateProgress | null>('app.update.downloadProgress')
 };

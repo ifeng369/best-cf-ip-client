@@ -173,7 +173,7 @@ return 0;
 
 static bool IsAdmin(HttpRequest req) => req.Headers.TryGetValue("x-trim-isadmin", out var v) && v.ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
 static bool IsLoopback(ConnectionInfo c) => IPAddress.TryParse(c.RemoteIpAddress?.ToString() ?? "", out var ip) && IPAddress.IsLoopback(ip);
-static bool IsWriteMethod(string method) => !(method is "app.info" or "state.get" or "config.get" or "logs.read" or "app.update.check" or "app.update.log");
+static bool IsWriteMethod(string method) => !(method is "app.info" or "state.get" or "config.get" or "logs.read" or "app.update.check" or "app.update.log" or "app.update.downloadProgress");
 
 // ===== 服务 =====
 public sealed partial class CfipService
@@ -316,6 +316,8 @@ public sealed partial class CfipService
     }
 
     private UpdateResult? _lastUpdate;
+    private UpdateProgress? _downloadProgress;
+    public object? DownloadProgress() => _downloadProgress;
 
     public async Task<object?> Rpc(string method, JsonElement p)
     {
@@ -372,6 +374,8 @@ public sealed partial class CfipService
                 var result = await SelfUpdate.Check(c);
                 _lastUpdate = result;
                 return result;
+            case "app.update.downloadProgress":
+                return _downloadProgress;
             case "app.update.download":
                 var dcfg = Store.Load<ConfigData>(AppInfo.ConfigPath);
                 var asset = new UpdateAsset
@@ -387,6 +391,7 @@ public sealed partial class CfipService
                 var path = await SelfUpdate.Download(dcfg, asset, prog =>
                 {
                     prog.Version = version;
+                    _downloadProgress = prog;
                     Emit("app.updateProgress", prog);
                 });
                 return new { version, path };
