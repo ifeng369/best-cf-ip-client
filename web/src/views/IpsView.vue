@@ -301,21 +301,21 @@ const data = computed<IpRow[]>(() => s.value?.rows ?? []);
 }
 
 .ip-table :deep(.t-table) {
-  font-size: 12px;
+  font-size: 10px !important;
 }
 
 .ip-table :deep(.t-table th),
 .ip-table :deep(.t-table td) {
-  font-size: 11px !important;
-  padding: 6px 10px !important;
+  font-size: 10px !important;
+  padding: 5px 8px !important;
 }
 
 .ip-table :deep(.t-table .t-table__cell),
 .ip-table :deep(.t-table th .t-table__cell) {
-  font-size: 11px !important;
+  font-size: 10px !important;
 }
 
 .ip-table :deep(.t-button) {
-  font-size: 11px !important;
+  font-size: 10px !important;
 }
 </style>
