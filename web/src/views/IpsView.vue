@@ -300,22 +300,16 @@ const data = computed<IpRow[]>(() => s.value?.rows ?? []);
   color: var(--text-3);
 }
 
-.ip-table :deep(.t-table) {
+.ip-table,
+.ip-table th,
+.ip-table td,
+.ip-table .t-table__cell,
+.ip-table .t-button {
   font-size: 10px !important;
 }
 
-.ip-table :deep(.t-table th),
-.ip-table :deep(.t-table td) {
-  font-size: 10px !important;
+.ip-table th,
+.ip-table td {
   padding: 5px 8px !important;
-}
-
-.ip-table :deep(.t-table .t-table__cell),
-.ip-table :deep(.t-table th .t-table__cell) {
-  font-size: 10px !important;
-}
-
-.ip-table :deep(.t-button) {
-  font-size: 10px !important;
 }
 </style>
