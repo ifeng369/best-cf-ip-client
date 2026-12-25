@@ -976,14 +976,26 @@ public static class SelfUpdate
         if (release.Tag.Length == 0) release.Tag = "v" + release.Version;
         if (!release.PageUrl.StartsWith("http")) release.PageUrl = $"https://github.com/{RepoSlug}/releases/tag/{release.Tag}";
         if (release.Notes.Length > 4000) release.Notes = release.Notes[..4000];
-        // NAS 资产按约定命名组装（忽略清单泛化 asset）
+        // NAS 资产按约定命名组装，大小/校验和从清单读取
         var assetName = $"CfipClient-nas-{release.Version}-amd64.fpk";
+        long assetSize = 0;
+        string assetSha = "";
+        if (root.TryGetProperty("assets", out var assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in assetsEl.EnumerateArray())
+            {
+                if (!a.TryGetProperty("name", out var n) || n.GetString() != assetName) continue;
+                if (a.TryGetProperty("size", out var s) && s.TryGetInt64(out var sz)) assetSize = sz;
+                if (a.TryGetProperty("sha256", out var h) && h.ValueKind == JsonValueKind.String) assetSha = h.GetString() ?? "";
+                break;
+            }
+        }
         release.Asset = new UpdateAsset
         {
             Name = assetName,
             Url = $"https://github.com/{RepoSlug}/releases/download/{release.Tag}/{assetName}",
-            Size = 0,
-            Sha256 = ""
+            Size = assetSize,
+            Sha256 = assetSha
         };
         var hasUpdate = CompareVersions(release.Version, current) > 0;
         return new UpdateResult { CurrentVersion = current, LatestVersion = release.Version, HasUpdate = hasUpdate, Release = release };
