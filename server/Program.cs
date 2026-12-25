@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using System.Threading.Channels;
 using CfipServer;
+using Microsoft.Extensions.FileProviders;
 
 // ===== 命令行模式（无需 HTTP 服务）=====
 if (args.Length > 0)
@@ -59,6 +60,7 @@ var service = new CfipService(logSvc);
 var uiDir = AppInfo.UiDir;
 var prefix = Environment.GetEnvironmentVariable("CFIP_GATEWAY_PREFIX") ?? "";
 if (prefix == "/") prefix = "";
+var webRoot = prefix.Trim('/').Length > 0 ? "/" + prefix.Trim('/') : "";
 
 async Task HandleRpc(HttpContext ctx)
 {
@@ -105,40 +107,29 @@ async Task HandleEvents(HttpContext ctx)
     catch (IOException) { }
 }
 
-void MapApi(IEndpointRouteBuilder ep)
+async Task SendIndex(HttpContext ctx)
 {
-    ep.MapGet("/api/health", () => Results.Json(new { ok = true, service = "cfip-server", version = AppInfo.Version }));
-    ep.MapPost("/api/rpc", HandleRpc);
-    ep.MapGet("/api/events", HandleEvents);
-    ep.MapFallback(async (HttpContext ctx) =>
-    {
-        var index = Path.Combine(uiDir, "index.html");
-        if (!File.Exists(index)) { ctx.Response.StatusCode = 404; await ctx.Response.WriteAsync("ui not found: " + index); return; }
-        ctx.Response.ContentType = "text/html; charset=utf-8";
-        await ctx.Response.SendFileAsync(index);
-    });
+    var index = Path.Combine(uiDir, "index.html");
+    if (!File.Exists(index)) { ctx.Response.StatusCode = 404; await ctx.Response.WriteAsync("ui not found: " + index); return; }
+    ctx.Response.ContentType = "text/html; charset=utf-8";
+    await ctx.Response.SendFileAsync(index);
 }
 
-if (prefix.Length > 0)
+IFileProvider uiFiles = Directory.Exists(uiDir) ? new PhysicalFileProvider(uiDir) : new NullFileProvider();
+app.UseStaticFiles(new StaticFileOptions { FileProvider = uiFiles, RequestPath = webRoot });
+
+app.MapGet("/api/health", () => Results.Json(new { ok = true, service = "cfip-server", version = AppInfo.Version }));
+app.MapPost("/api/rpc", HandleRpc);
+app.MapGet("/api/events", HandleEvents);
+if (webRoot.Length > 0)
 {
-    var p = "/" + prefix.Trim('/');
-    app.Map(p + "/", (HttpContext ctx) =>
-    {
-        var index = Path.Combine(uiDir, "index.html");
-        if (!File.Exists(index)) { ctx.Response.StatusCode = 404; return Task.CompletedTask; }
-        ctx.Response.ContentType = "text/html; charset=utf-8";
-        return ctx.Response.SendFileAsync(index);
-    });
-    app.Map(p + "/api/health", () => Results.Json(new { ok = true, service = "cfip-server", version = AppInfo.Version }));
-    app.MapPost(p + "/api/rpc", HandleRpc);
-    app.MapGet(p + "/api/events", HandleEvents);
+    app.MapGet(webRoot + "/", SendIndex);
+    app.MapGet(webRoot + "/api/health", () => Results.Json(new { ok = true, service = "cfip-server", version = AppInfo.Version }));
+    app.MapPost(webRoot + "/api/rpc", HandleRpc);
+    app.MapGet(webRoot + "/api/events", HandleEvents);
 }
-MapApi(app);
-app.Map("/api/{**rest}", (HttpContext ctx) => { ctx.Response.StatusCode = 404; return Task.CompletedTask; });
-if (Directory.Exists(uiDir))
-{
-    app.UseStaticFiles(new StaticFileOptions { FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(uiDir) });
-}
+app.MapGet("/api/health/{**rest}", (HttpContext ctx) => { ctx.Response.StatusCode = 404; return Task.CompletedTask; });
+app.MapFallback(SendIndex);
 
 // 健康检查端口文件（供飞牛 cmd/main 探测）
 var healthBind = Environment.GetEnvironmentVariable("CFIP_HEALTH_BIND");
@@ -149,16 +140,17 @@ if (!string.IsNullOrWhiteSpace(healthBind))
     {
         try
         {
-            var b = System.Net.IPEndPoint.Parse(healthBind);
+            var b = IPEndPoint.Parse(healthBind);
             var l = new System.Net.Sockets.TcpListener(b);
             l.Start();
-            var port = ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+            var port = ((IPEndPoint)l.LocalEndpoint).Port;
             if (!string.IsNullOrWhiteSpace(healthPortFile)) File.WriteAllText(healthPortFile, port.ToString());
-            var mini = WebApplication.CreateBuilder();
-            mini.WebHost.UseUrls($"http://127.0.0.1:{port}");
-            var a = mini.Build();
-            a.MapGet("/api/health", () => Results.Json(new { ok = true, service = "cfip-server" }));
-            await a.RunAsync();
+            // Kestrel 自己监听健康端口，避免同进程起第二个 WebApplication
+            var a = WebApplication.CreateBuilder();
+            a.WebHost.UseUrls($"http://127.0.0.1:{port}");
+            var mini = a.Build();
+            mini.MapGet("/api/health", () => Results.Json(new { ok = true, service = "cfip-server", version = AppInfo.Version }));
+            await mini.RunAsync();
         }
         catch (Exception ex) { logSvc.Write("[health] " + ex.Message, "W"); }
     });
@@ -172,7 +164,7 @@ await app.RunAsync();
 return 0;
 
 static bool IsAdmin(HttpRequest req) => req.Headers.TryGetValue("x-trim-isadmin", out var v) && v.ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
-static bool IsLoopback(ConnectionInfo c) => System.Net.IPAddress.TryParse(c.RemoteIpAddress?.ToString() ?? "", out var ip) && System.Net.IPAddress.IsLoopback(ip);
+static bool IsLoopback(ConnectionInfo c) => IPAddress.TryParse(c.RemoteIpAddress?.ToString() ?? "", out var ip) && IPAddress.IsLoopback(ip);
 static bool IsWriteMethod(string method) => !(method is "app.info" or "state.get" or "config.get" or "logs.read" or "app.update.check" or "app.update.log");
 
 // ===== 服务 =====
