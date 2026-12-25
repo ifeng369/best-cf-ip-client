@@ -131,40 +131,37 @@ if (webRoot.Length > 0)
 app.MapGet("/api/health/{**rest}", (HttpContext ctx) => { ctx.Response.StatusCode = 404; return Task.CompletedTask; });
 app.MapFallback(SendIndex);
 
-// 健康检查端口文件（供飞牛 cmd/main 探测）
+// 健康检查端口文件（供飞牛 cmd/main 探测）：直接由 TcpListener 应答，避免同端口起第二个 Kestrel
 var healthBind = Environment.GetEnvironmentVariable("CFIP_HEALTH_BIND");
 var healthPortFile = Environment.GetEnvironmentVariable("CFIP_HEALTH_PORT_FILE");
 if (!string.IsNullOrWhiteSpace(healthBind))
 {
-    // 同一个 Kestrel 同时监听健康端口，避免 TcpListener 与 Kestrel 重复绑定同一端口
-    try
+    var listener = new System.Net.Sockets.TcpListener(IPEndPoint.Parse(healthBind));
+    listener.Start();
+    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    if (!string.IsNullOrWhiteSpace(healthPortFile)) File.WriteAllText(healthPortFile, port.ToString());
+    app.Lifetime.ApplicationStopping.Register(() => listener.Stop());
+    _ = Task.Run(async () =>
     {
-        var b = IPEndPoint.Parse(healthBind);
-        var l = new System.Net.Sockets.TcpListener(b);
-        l.Start();
-        var port = ((IPEndPoint)l.LocalEndpoint).Port;
-        l.Stop();
-        var healthUrl = $"http://127.0.0.1:{port}";
-        if (listenSocket.Length > 0)
+        var body = $"{{\"ok\":true,\"service\":\"cfip-server\",\"version\":\"{AppInfo.Version}\"}}";
+        var bodyBytes = System.Text.Encoding.UTF8.GetBytes(body);
+        var resp = System.Text.Encoding.UTF8.GetBytes(
+            $"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n").Concat(bodyBytes).ToArray();
+        while (true)
         {
-            builder.WebHost.ConfigureKestrel(k =>
+            System.Net.Sockets.TcpClient client;
+            try { client = await listener.AcceptTcpClientAsync(); }
+            catch { break; }
+            _ = Task.Run(async () =>
             {
-                k.ListenUnixSocket(listenSocket);
-                k.Listen(IPAddress.Loopback, port);
+                using (client)
+                {
+                    try { using var s = client.GetStream(); await s.WriteAsync(resp); await s.FlushAsync(); }
+                    catch { }
+                }
             });
         }
-        else
-        {
-            var existing = Environment.GetEnvironmentVariable("CFIP_BIND") ?? "http://127.0.0.1:7989";
-            builder.WebHost.UseUrls(existing, healthUrl);
-        }
-        app.Lifetime.ApplicationStarted.Register(() =>
-        {
-            try { if (!string.IsNullOrWhiteSpace(healthPortFile)) File.WriteAllText(healthPortFile, port.ToString()); }
-            catch (Exception ex) { logSvc.Write("[health] " + ex.Message, "W"); }
-        });
-    }
-    catch (Exception ex) { logSvc.Write("[health] " + ex.Message, "W"); }
+    });
 }
 
 service.Log.Write($"服务启动 {AppInfo.Version}  {(listenSocket.Length > 0 ? "unix:" + listenSocket : app.Urls.FirstOrDefault())}  data={AppInfo.DataDir} ui={uiDir} prefix={prefix}");
