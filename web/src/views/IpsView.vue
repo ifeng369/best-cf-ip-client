@@ -306,15 +306,19 @@ const data = computed<IpRow[]>(() => s.value?.rows ?? []);
 
 .ip-table :deep(.t-table th),
 .ip-table :deep(.t-table td) {
-  font-size: 12px;
-  padding: 8px 12px;
+  font-size: 11px;
+  padding: 6px 10px;
 }
 
 .ip-table :deep(.t-table th .t-table__cell) {
-  font-size: 12px;
+  font-size: 11px;
+}
+
+.ip-table :deep(.t-table__cell) {
+  font-size: 11px;
 }
 
 .ip-table :deep(.t-button) {
-  font-size: 12px;
+  font-size: 11px;
 }
 </style>
