@@ -98,20 +98,12 @@ function onSaveProxy() {
 
       <div class="field-row four">
         <div class="field">
-          <label class="field-label">第一轮并发</label>
+          <label class="field-label">探测并发</label>
           <t-input-number v-model="form.concurrency" :min="1" :max="128" theme="normal" />
-        </div>
-        <div class="field">
-          <label class="field-label">第二轮并发</label>
-          <t-input-number v-model="form.round2Concurrency" :min="1" :max="64" theme="normal" />
         </div>
         <div class="field">
           <label class="field-label">最少通过数</label>
           <t-input-number v-model="form.minPass" :min="1" :max="500" theme="normal" />
-        </div>
-        <div class="field">
-          <label class="field-label">第二轮采样</label>
-          <t-input-number v-model="form.probeSamples" :min="1" :max="5" theme="normal" />
         </div>
       </div>
 
@@ -169,12 +161,6 @@ function onSaveProxy() {
           <label class="field-label">耗时上限 ms</label>
           <t-input-number v-model="form.speedTimeLimitMs" :min="1000" :max="30000" theme="normal" />
         </div>
-        <div class="field">
-          <label class="field-label">测速个数</label>
-          <t-input-number v-model="form.speedTop" :min="0" :max="500" theme="normal" />
-        </div>
-      </div>
-      <div class="field-row four">
         <div class="field">
           <label class="field-label">连续 429 中止</label>
           <t-input-number v-model="form.speedLimitAbort" :min="0" :max="20" theme="normal" />

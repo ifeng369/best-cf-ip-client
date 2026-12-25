@@ -86,9 +86,9 @@ const data = computed<IpRow[]>(() => s.value?.rows ?? []);
           <div class="stat-value">{{ state.nextRunAt || '-' }}</div>
         </div>
         <div class="stat">
-          <div class="stat-label">候选 / 第一轮 / 第二轮</div>
+          <div class="stat-label">候选 / 通过</div>
           <div class="stat-value">
-            <template v-if="s">{{ s.candidates }} / {{ s.round1Pass }} / {{ s.round2Pass }}</template>
+            <template v-if="s">{{ s.candidates }} / {{ s.round1Pass }}</template>
             <template v-else>-</template>
           </div>
         </div>

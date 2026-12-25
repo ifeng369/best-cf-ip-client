@@ -54,8 +54,8 @@ public sealed class ConfigData
     public int SpeedCapBytes { get; set; } = 524288;
     public int SpeedBitsLimit { get; set; } = 4194304;
     public int SpeedTimeLimitMs { get; set; } = 6000;
-    public int SpeedLimitAbort { get; set; } = 3;
-    public int SpeedTop { get; set; } = 60;
+    public int SpeedLimitAbort { get; set; } = 0;
+    public int SpeedTop { get; set; }
     public int SpeedConcurrency { get; set; } = 4;
     public string RepoOwner { get; set; } = "";
     public string RepoName { get; set; } = "";
@@ -687,33 +687,17 @@ public sealed class Pipeline
                          .OrderBy(x => ColoKey(x, curColo)).ToList();
             if (top1.Count == 0) throw new Exception("第一轮没有任何可用 IP");
 
-            log.Write($"第二轮复测全部 {top1.Count} 个");
-            var r2 = await ProbeAll(cfg, top1.Select(x => x.Cand).ToList(), 2, cfg.Round2Concurrency, log,
-                onEach, onProgress == null ? null : (d, t) => onProgress(d, t, 2));
+            if (top1.Count < cfg.MinPass) throw new Exception($"达标 IP 只有 {top1.Count} 个（阈值 {cfg.MinPass}），本轮作废，不更新 GitHub");
+            var chosen = top1.ToList();
 
-            var coloMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var x in top1) if (x.Colo.Length > 0) coloMap[x.Cand.Ip] = x.Colo;
-            foreach (var x in r2) if (x.Colo.Length == 0 && coloMap.TryGetValue(x.Cand.Ip, out var c)) x.Colo = c;
-
-            var good = r2.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.MaxTtfbMs)
-                         .OrderBy(x => ColoKey(x, curColo)).ToList();
-            r.Round2Pass = good.Count;
-            LogFailSummary(log, "第二轮", r2);
-            log.Write($"第二轮通过 {good.Count}（耗时 {sw.Elapsed.TotalSeconds:0.0} s）");
-            sw.Restart();
-
-            if (good.Count < cfg.MinPass) throw new Exception($"达标 IP 只有 {good.Count} 个（阈值 {cfg.MinPass}），本轮作废，不更新 GitHub");
-            var chosen = good.ToList();
-
-            if (cfg.SpeedTestEnabled && top1.Count > 0)
+            if (cfg.SpeedTestEnabled && chosen.Count > 0)
             {
-                log.Write($"测速 {top1.Count} 个（并发 {cfg.SpeedConcurrency}，每个 {cfg.SpeedCapBytes / 1024} KB）…");
+                log.Write($"测速全部 {chosen.Count} 个（并发 {cfg.SpeedConcurrency}，每个 {cfg.SpeedCapBytes / 1024} KB）…");
                 var so = new SpeedOutcome();
-                await SpeedAll(cfg, top1, log, onEach, so);
-                var sp = top1.Where(x => x.SpeedKbps > 0).ToList();
-                log.Write($"测速完成 {sp.Count}/{top1.Count} 个" + (sp.Count > 0 ? $"，最快 {SpeedText(sp.Max(x => x.SpeedKbps))}/s" : ""));
+                await SpeedAll(cfg, chosen, log, onEach, so);
+                var sp = chosen.Where(x => x.SpeedKbps > 0).ToList();
+                log.Write($"测速完成 {sp.Count}/{chosen.Count} 个" + (sp.Count > 0 ? $"，最快 {SpeedText(sp.Max(x => x.SpeedKbps))}/s" : ""));
                 log.Write($"[time] 测速用时 {sw.Elapsed.TotalSeconds:0.0} s");
-                MergeSpeeds(chosen, top1);
                 if (!so.Aborted && sp.Count > 0)
                 {
                     var measured = chosen.Where(x => x.SpeedKbps > 0).ToList();
