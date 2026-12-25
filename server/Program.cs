@@ -121,13 +121,24 @@ void MapApi(IEndpointRouteBuilder ep)
 
 if (prefix.Length > 0)
 {
-    app.Map("/" + prefix.Trim('/') + "/api/health", () => Results.Json(new { ok = true, service = "cfip-server", version = AppInfo.Version }));
-    app.MapPost("/" + prefix.Trim('/') + "/api/rpc", HandleRpc);
-    app.MapGet("/" + prefix.Trim('/') + "/api/events", HandleEvents);
+    var p = "/" + prefix.Trim('/');
+    app.Map(p + "/", (HttpContext ctx) =>
+    {
+        var index = Path.Combine(uiDir, "index.html");
+        if (!File.Exists(index)) { ctx.Response.StatusCode = 404; return Task.CompletedTask; }
+        ctx.Response.ContentType = "text/html; charset=utf-8";
+        return ctx.Response.SendFileAsync(index);
+    });
+    app.Map(p + "/api/health", () => Results.Json(new { ok = true, service = "cfip-server", version = AppInfo.Version }));
+    app.MapPost(p + "/api/rpc", HandleRpc);
+    app.MapGet(p + "/api/events", HandleEvents);
 }
 MapApi(app);
 app.Map("/api/{**rest}", (HttpContext ctx) => { ctx.Response.StatusCode = 404; return Task.CompletedTask; });
-app.UseStaticFiles(new StaticFileOptions { FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(uiDir) });
+if (Directory.Exists(uiDir))
+{
+    app.UseStaticFiles(new StaticFileOptions { FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(uiDir) });
+}
 
 // 健康检查端口文件（供飞牛 cmd/main 探测）
 var healthBind = Environment.GetEnvironmentVariable("CFIP_HEALTH_BIND");
