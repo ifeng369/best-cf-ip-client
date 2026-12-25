@@ -66,10 +66,15 @@ jobs:
         # artifact 保留 nas/build 目录结构，下面统一展开查找
       - name: Normalize release assets
         shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p out
-          find release -name '*.fpk' -exec cp {} out/ \;
+          VERSION="${VERSION#v}"
+          SRC="$(find release -name '*.fpk' | head -n 1)"
+          test -n "$SRC" || { echo "no fpk in artifact"; find release -type f; exit 1; }
+          cp "$SRC" "out/CfipClient-nas-${VERSION}-amd64.fpk"
           ls -lh out/*.fpk
 
       - name: Publish release
