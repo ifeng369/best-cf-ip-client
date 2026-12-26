@@ -43,7 +43,7 @@ const features = [
   {
     icon: CloudDownloadIcon,
     title: '每小时优选',
-    desc: '自动获取上游源 IP，TCP/TLS/TTFB 两轮探测并按测速排序，定时上传结果。'
+    desc: '自动获取上游源 IP，TCP/TLS/TTFB 探测并按测速排序，定时上传结果。'
   },
   {
     icon: InternetIcon,

@@ -20,7 +20,6 @@ export interface StateData {
   lastError: string;
   candidates: number;
   round1Pass: number;
-  round2Pass: number;
   published: number;
   publishState: string;
   bestIp: string;
@@ -34,7 +33,6 @@ export interface StateData {
 export interface RunProgress {
   running: boolean;
   phase: string;
-  round: number;
   done: number;
   total: number;
   message: string;
@@ -94,13 +92,11 @@ export interface ConfigData {
   probeHost: string;
   probePath: string;
   concurrency: number;
-  round2Concurrency: number;
   connectTimeoutMs: number;
   httpTimeoutMs: number;
   probeBudgetMs: number;
   maxTtfbMs: number;
   minPass: number;
-  probeSamples: number;
   adaptiveConcurrency: boolean;
   speedTestEnabled: boolean;
   speedTestPath: string;

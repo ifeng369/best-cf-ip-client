@@ -41,13 +41,11 @@ public sealed class ConfigData
     public string ProbeHost { get; set; } = "speed.cloudflare.com";
     public string ProbePath { get; set; } = "/cdn-cgi/trace";
     public int Concurrency { get; set; } = 16;
-    public int Round2Concurrency { get; set; } = 8;
     public int ConnectTimeoutMs { get; set; } = 800;
     public int HttpTimeoutMs { get; set; } = 4000;
     public int ProbeBudgetMs { get; set; } = 12000;
     public int MaxTtfbMs { get; set; } = 6000;
     public int MinPass { get; set; } = 15;
-    public int ProbeSamples { get; set; } = 3;
     public bool AdaptiveConcurrency { get; set; } = true;
     public bool SpeedTestEnabled { get; set; } = true;
     public string SpeedTestPath { get; set; } = "/__down?bytes=1048576";
@@ -94,7 +92,6 @@ public sealed class StateData
     public string LastError { get; set; } = "";
     public int Candidates { get; set; }
     public int Round1Pass { get; set; }
-    public int Round2Pass { get; set; }
     public int Published { get; set; }
     public string PublishState { get; set; } = "";
     public string BestIp { get; set; } = "";
@@ -108,7 +105,6 @@ public sealed class StateData
 public sealed class RunProgress
 {
     public bool Running { get; set; }
-    public int Round { get; set; }
     public int Done { get; set; }
     public int Total { get; set; }
     public string Phase { get; set; } = "idle";
@@ -251,7 +247,6 @@ public sealed class ProbeResult
     public double ConnectMs;
     public double TlsMs;
     public double TtfbMs;
-    public int Round = 1;
     public double SpeedKbps;
     public string SpeedErr = "";
     public bool SpeedLimited;
@@ -274,7 +269,6 @@ public sealed class RunResult
     public string Error = "";
     public int Candidates;
     public int Round1Pass;
-    public int Round2Pass;
     public int Published;
     public string PublishState = "";
     public string BestIp = "";
@@ -359,14 +353,6 @@ public sealed class Pipeline
         return string.Join("\n", lines);
     }
 
-    private static double Median(List<double> v)
-    {
-        if (v.Count == 0) return 0;
-        v.Sort();
-        int m = v.Count / 2;
-        return v.Count % 2 == 1 ? v[m] : (v[m - 1] + v[m]) / 2.0;
-    }
-
     private static double ColoKey(ProbeResult pr, string colo) => colo.Length > 0 && pr.Colo == colo ? pr.Score * 0.92 : pr.Score;
 
     private static string FailKind(string err)
@@ -421,9 +407,9 @@ public sealed class Pipeline
         throw new Exception(last?.Message ?? "未知错误");
     }
 
-    private static async Task<ProbeResult> ProbeOne(ConfigData cfg, Candidate cand, int round)
+    private static async Task<ProbeResult> ProbeOne(ConfigData cfg, Candidate cand)
     {
-        var res = new ProbeResult { Cand = cand, Round = round };
+        var res = new ProbeResult { Cand = cand };
         var task = Task.Run(() => ProbeSync(cfg, cand, res));
         var done = await Task.WhenAny(task, Task.Delay(Math.Max(1000, cfg.ProbeBudgetMs)));
         if (done != task) { res.Ok = false; res.Err = "超出总预算"; return res; }
@@ -485,39 +471,17 @@ public sealed class Pipeline
         catch (Exception ex) { res.Ok = false; res.Err = ex.GetBaseException().Message; }
     }
 
-    private static async Task<ProbeResult> ProbeSample(ConfigData cfg, Candidate cand, int round, int samples)
-    {
-        var oks = new List<ProbeResult>();
-        string lastErr = "";
-        for (int i = 0; i < samples; i++)
-        {
-            var one = await ProbeOne(cfg, cand, round);
-            if (one.Ok) oks.Add(one); else lastErr = one.Err;
-            if (i + 1 < samples) await Task.Delay(120);
-        }
-        if (oks.Count == 0) return new ProbeResult { Cand = cand, Round = round, Ok = false, Err = lastErr };
-        int need = Math.Max(1, (samples + 1) / 2);
-        var res = new ProbeResult { Cand = cand, Round = round, Ok = oks.Count >= need };
-        res.ConnectMs = Median(oks.Select(x => x.ConnectMs).ToList());
-        res.TlsMs = oks.Min(x => x.TlsMs);
-        res.TtfbMs = Median(oks.Select(x => x.TtfbMs).ToList());
-        res.Colo = oks.Select(x => x.Colo).FirstOrDefault(c => !string.IsNullOrEmpty(c)) ?? "";
-        if (!res.Ok) res.Err = $"仅 {oks.Count}/{samples} 次成功";
-        return res;
-    }
-
-    private static async Task<List<ProbeResult>> ProbeAll(ConfigData cfg, List<Candidate> cands, int round, int conc, Logger log, Action<ProbeResult>? onEach, Action<int, int>? onTick)
+    private static async Task<List<ProbeResult>> ProbeAll(ConfigData cfg, List<Candidate> cands, int conc, Logger log, Action<ProbeResult>? onEach, Action<int, int>? onTick)
     {
         int maxConc = Math.Max(1, conc);
         int cur = maxConc;
-        int samples = round >= 2 ? Math.Max(1, Math.Min(5, cfg.ProbeSamples)) : 1;
         var all = new List<ProbeResult>();
         int idx = 0;
         while (idx < cands.Count)
         {
             var batch = cands.Skip(idx).Take(cur).ToList();
             idx += batch.Count;
-            var part = (await Task.WhenAll(batch.Select(c => ProbeSample(cfg, c, round, samples)))).ToList();
+            var part = (await Task.WhenAll(batch.Select(c => ProbeOne(cfg, c)))).ToList();
             if (onEach != null) foreach (var pr in part) { try { onEach(pr); } catch { } }
             all.AddRange(part);
             if (onTick != null) { try { onTick(all.Count, cands.Count); } catch { } }
@@ -647,7 +611,7 @@ public sealed class Pipeline
         }
     }
 
-    public static async Task<RunResult> Run(ConfigData cfg, Logger log, bool publish, Action<ProbeResult>? onEach, Action<int, int, int>? onProgress, CancellationToken ct = default)
+    public static async Task<RunResult> Run(ConfigData cfg, Logger log, bool publish, Action<ProbeResult>? onEach, Action<int, int>? onProgress, CancellationToken ct = default)
     {
         var r = new RunResult();
         var totalSw = System.Diagnostics.Stopwatch.StartNew();
@@ -666,14 +630,13 @@ public sealed class Pipeline
             var cands = Parse(text);
             r.Candidates = cands.Count;
             if (cands.Count == 0) throw new Exception("上游没有解析出任何 IP");
-            log.Write($"候选项 {cands.Count} 个，开始第一轮复测（并发 {cfg.Concurrency}）");
+            log.Write($"候选项 {cands.Count} 个，开始探测（并发 {cfg.Concurrency}）");
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var r1 = await ProbeAll(cfg, cands, 1, cfg.Concurrency, log,
-                onEach, onProgress == null ? null : (d, t) => onProgress(d, t, 1));
+            var r1 = await ProbeAll(cfg, cands, cfg.Concurrency, log, onEach, onProgress);
             r.Round1Pass = r1.Count(x => x.Ok);
-            log.Write($"第一轮通过 {r.Round1Pass}/{cands.Count}（耗时 {sw.Elapsed.TotalSeconds:0.0} s）");
-            LogFailSummary(log, "第一轮", r1);
+            log.Write($"探测通过 {r.Round1Pass}/{cands.Count}（耗时 {sw.Elapsed.TotalSeconds:0.0} s）");
+            LogFailSummary(log, "探测", r1);
             sw.Restart();
 
             // 机房抖动抑制：优先与当前最优 IP 同机房（最多容忍 8% 的分数劣势）
@@ -685,7 +648,7 @@ public sealed class Pipeline
 
             var top1 = r1.Where(x => x.Ok && x.TtfbMs > 0 && x.TtfbMs <= cfg.MaxTtfbMs)
                          .OrderBy(x => ColoKey(x, curColo)).ToList();
-            if (top1.Count == 0) throw new Exception("第一轮没有任何可用 IP");
+            if (top1.Count == 0) throw new Exception("没有可用 IP");
 
             if (top1.Count < cfg.MinPass) throw new Exception($"达标 IP 只有 {top1.Count} 个（阈值 {cfg.MinPass}），本轮作废，不更新 GitHub");
             var chosen = top1.ToList();

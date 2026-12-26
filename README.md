@@ -58,7 +58,7 @@ CFIP_VERSION=v1.0.0 CFIP_ARCH=amd64 bash nas/build-fpk.sh
 配置保存在数据目录的 `config.json`（界面「系统设置」可改），Token 保存在 `token.dat`（权限 0600，仅 root 可读，不显示原值）。
 
 - 数据源：`sourceUrls` 每行一个上游列表源，依次回退
-- 探测：两轮 TCP → TLS → `GET /cdn-cgi/trace`，第二轮多次采样复核，同机房 8% 容差，最少通过数 `minPass` 不足则作废本轮
+- 探测：一轮 TCP → TLS → `GET /cdn-cgi/trace`，同机房 8% 容差，最少通过数 `minPass` 不足则作废本轮
 - 测速：下载样本测速，按速度排序；连续 `speedLimitAbort` 个 429 中止测速改为按延迟排序
 - 发布：GitHub Contents API 更新仓库内 `best-cf-ip.txt`，内容不变时跳过提交
 - 定时：`intervalMinutes`（默认 60），`runOnStart` 启动即检测，状态与日志写入数据目录 `logs/`

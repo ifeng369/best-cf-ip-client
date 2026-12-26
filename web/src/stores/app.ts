@@ -17,7 +17,7 @@ export const state = reactive({
   page: 'ips' as 'ips' | 'settings' | 'about',
   info: null as AppInfo | null,
   stateData: null as StateData | null,
-  progress: { running: false, phase: 'idle', round: 0, done: 0, total: 0, message: '', startedAt: '' } as RunProgress,
+  progress: { running: false, phase: 'idle', done: 0, total: 0, message: '', startedAt: '' } as RunProgress,
   nextRunAt: '',
   config: null as ConfigData | null,
   tokenConfigured: false,

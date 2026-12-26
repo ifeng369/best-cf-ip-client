@@ -96,7 +96,7 @@ const data = computed<IpRow[]>(() => s.value?.rows ?? []);
 
       <div v-if="running" class="progress-box">
         <div class="progress-head">
-          <span>第 {{ state.progress.round || 1 }} 轮探测</span>
+          <span>探测中</span>
           <span>{{ state.progress.done }} / {{ state.progress.total }}（{{ pct }}%）</span>
         </div>
         <t-progress theme="line" :percentage="pct" :label="false" />

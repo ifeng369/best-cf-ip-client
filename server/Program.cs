@@ -232,7 +232,6 @@ public sealed partial class CfipService
             if (_progress.Running) return;
             _progress.Running = true;
             _progress.Phase = "prepare";
-            _progress.Round = 0;
             _progress.Done = 0;
             _progress.Total = 0;
             _progress.StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
@@ -246,10 +245,9 @@ public sealed partial class CfipService
             _runCts = new CancellationTokenSource();
             var result = await Pipeline.Run(cfg, _log, true,
                 pr => { /* 单个完成不单独推，进度按批次 */ },
-                (done, total, round) =>
+                (done, total) =>
                 {
                     _progress.Phase = "probe";
-                    _progress.Round = round;
                     _progress.Done = done;
                     _progress.Total = total;
                     Emit("progress", Snapshot());
@@ -288,7 +286,7 @@ public sealed partial class CfipService
             LastRunAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             LastDurationSec = Math.Round(r.DurationSec, 1),
             LastSuccess = r.Success, LastError = r.Error,
-            Candidates = r.Candidates, Round1Pass = r.Round1Pass, Round2Pass = r.Round2Pass,
+            Candidates = r.Candidates, Round1Pass = r.Round1Pass,
             Published = r.Published, PublishState = r.PublishState,
             BestIp = r.BestIp, BestColo = r.BestColo, BestAddr = r.BestAddr, BestScore = r.BestScore,
             Text = r.Text, Rows = rows
@@ -298,7 +296,7 @@ public sealed partial class CfipService
 
     private object Snapshot() => new
     {
-        running = _progress.Running, phase = _progress.Phase, round = _progress.Round,
+        running = _progress.Running, phase = _progress.Phase,
         done = _progress.Done, total = _progress.Total, message = _progress.Message,
         startedAt = _progress.StartedAt
     };
